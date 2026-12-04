@@ -9,7 +9,7 @@
 | worker (NestJS, worker.ts) | BullMQ 잡 소비, 파이프라인 단계 실행 |
 | PostgreSQL | 문서, 추출 결과, 검증 결과, 검수 작업, 결정, 감사 로그, 평가 실행 |
 | Redis | BullMQ 큐 |
-| S3 | 원본과 마스킹본 보관 (로컬은 MinIO) |
+| S3 | 원본과 마스킹본 보관 (로컬은 S3 호환 로컬 스토리지(SeaweedFS 예정)) |
 | Claude API | 분류, 추출, 불일치 필드 판정 |
 | MCP 서버 | 모의 ERP 도구(`erp.post_entry` 등) 노출 |
 
@@ -85,7 +85,7 @@ else                     -> 검수 큐
 
 | 환경 | 구성 |
 | --- | --- |
-| 로컬 | docker compose: web, api, worker, Postgres, Redis, MinIO |
+| 로컬 | docker compose: web, api, worker, Postgres, Redis, S3 호환 로컬 스토리지(SeaweedFS 예정) |
 | 프로덕션 | EC2 1대에 compose 구성과 Caddy(HTTPS), S3, ECR 이미지, SSM Parameter Store |
 | DB | 비용을 보고 RDS 또는 컨테이너 Postgres 중 선택 (결정 대기) |
 

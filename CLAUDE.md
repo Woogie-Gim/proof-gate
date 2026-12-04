@@ -21,7 +21,7 @@ docs            설계 문서
 
 ```bash
 pnpm install              # 의존성 설치
-docker compose up -d      # Postgres, Redis, MinIO 기동
+docker compose up -d      # Postgres, Redis 기동 (S3 호환 로컬 스토리지(SeaweedFS 예정)는 W2 추가)
 pnpm --filter api dev     # API 개발 서버
 pnpm --filter web dev     # 웹 개발 서버
 pnpm --filter eval run    # 평가 실행 (기본은 모의 응답)

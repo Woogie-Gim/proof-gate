@@ -37,7 +37,7 @@
 | 백엔드 | NestJS (HTTP 진입점과 워커 진입점), Prisma, Zod |
 | DB | PostgreSQL |
 | 큐 | Redis, BullMQ |
-| 스토리지 | S3 (로컬은 MinIO) |
+| 스토리지 | S3 (로컬은 S3 호환 로컬 스토리지(SeaweedFS 예정)) |
 | AI | Claude API (소형 모델 우선, 필요 시 대형 모델 판정) |
 | 연동 | MCP 서버 (모의 ERP) |
 | 테스트 | Playwright, 평가 스크립트 |
