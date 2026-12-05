@@ -50,6 +50,9 @@
 
 - [x] W0 세팅
 - [ ] W1 설계
+  - [ ] 필드 스키마 (packages/schema, SPEC 3절 문서 유형별 Zod 스키마)
+  - [x] DB 스키마 (Prisma 스키마, 첫 마이그레이션, PrismaModule, 헬스체크 DB 확인)
+  - [x] CI 초기 세팅 (ESLint, vitest, GitHub Actions. 원격 첫 실행은 push 후 확인)
 - [ ] W2 합성 데이터와 모의 파이프라인
 - [ ] W3 실모델 연동
 - [ ] W4 규칙 검증과 평가 스크립트
