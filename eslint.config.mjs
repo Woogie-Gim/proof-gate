@@ -10,10 +10,10 @@ export default defineConfig(
   js.configs.recommended,
   tseslint.configs.recommendedTypeChecked,
   {
-    files: ['apps/api/**/*.ts'],
+    files: ['apps/api/**/*.ts', 'packages/schema/**/*.ts'],
     languageOptions: {
       parserOptions: {
-        project: ['apps/api/tsconfig.json', 'apps/api/tsconfig.scripts.json'],
+        project: ['apps/api/tsconfig.json', 'apps/api/tsconfig.scripts.json', 'packages/schema/tsconfig.json'],
         tsconfigRootDir: import.meta.dirname,
       },
     },

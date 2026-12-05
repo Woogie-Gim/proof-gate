@@ -9,10 +9,11 @@
   "scripts": {
     "db:generate": "pnpm -r --if-present db:generate",
     "db:validate": "pnpm -r --if-present db:validate",
+    "build:packages": "pnpm -r --filter \"./packages/*\" build",
     "lint": "eslint .",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test",
-    "check": "pnpm db:generate && pnpm db:validate && pnpm typecheck && pnpm lint && pnpm test"
+    "check": "pnpm db:generate && pnpm build:packages && pnpm db:validate && pnpm typecheck && pnpm lint && pnpm test"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

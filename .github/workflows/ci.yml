@@ -39,6 +39,10 @@ jobs:
       - name: Prisma generate
         run: pnpm db:generate
 
+      # apps/api가 빌드된 dist를 참조하므로 typecheck 전에 실행
+      - name: Build packages
+        run: pnpm build:packages
+
       - name: Prisma validate
         run: pnpm db:validate
 
