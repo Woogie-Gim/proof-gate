@@ -52,16 +52,46 @@ MVP는 보험 청구 한 흐름이 업로드부터 승인과 모의 시스템 �
 | 테이블 | 주요 컬럼 |
 | --- | --- |
 | users | id, name, role |
-| documents | id, claim_id, type, status, file_hash, s3_key, masked_s3_key, created_at |
-| extractions | id, document_id, run_no, fields(json), field_confidence(json), model, prompt_version |
-| validations | id, document_id, rule_id, passed, detail |
-| review_tasks | id, document_id, priority, reasons(json), status, assigned_to |
+| claims | id, status, created_at |
+| documents | id, claim_id(FK), type, status, file_hash, s3_key, masked_s3_key, created_at, updated_at |
+| pipeline_steps | id, document_id(FK), step, content_hash, status, result(json), error, attempts, created_at, updated_at |
+| extractions | id, document_id, run_no, fields(json), field_confidence(json), model, prompt_version, created_at |
+| validations | id, document_id, rule_id, passed, detail, created_at |
+| review_tasks | id, document_id, priority, reasons(json), status, assigned_to, created_at, updated_at |
 | decisions | id, document_id, decided_by, action, note, created_at |
-| audit_logs | id, actor, action, document_id, model, prompt_version, input_hash, result, created_at |
-| settings | key, value (임계값, 자동 승인 한도) |
+| audit_logs | id, actor, action, document_id, model, prompt_version, input_hash, result(json), created_at |
+| settings | key, value(json), updated_at (임계값, 자동 승인 한도) |
 | eval_runs | id, dataset, threshold, metrics(json), cost, created_at |
 
-claim 단위로 여러 문서를 묶는 claim_id를 두어 서류 세트 검증(필수서류, 중복)을 처리합니다.
+claim 단위로 여러 문서를 묶는 claims 테이블을 두고 documents.claim_id를 외래키로 연결해 서류 세트 검증(필수서류, 중복)을 처리합니다.
+
+### 5.1 열거형
+
+| 이름 | 값 |
+| --- | --- |
+| UserRole | UPLOADER, REVIEWER, ADMIN |
+| DocumentType | CLAIM_FORM(보험금 청구서), ITEMIZED_BILL(진료비 세부내역서), RECEIPT(진료비 영수증), BANK_COPY(통장 사본) |
+| DocumentStatus | UPLOADED, MASKED, CLASSIFIED, EXTRACTED, VALIDATED, AUTO_APPROVED, NEEDS_REVIEW, APPROVED, REJECTED, POSTED, WAITING |
+| ClaimStatus | OPEN, CLOSED |
+| PipelineStepName | MASK, CLASSIFY, EXTRACT, VALIDATE, ROUTE, POST |
+| StepStatus | RUNNING, SUCCEEDED, FAILED |
+| ReviewStatus | OPEN, IN_PROGRESS, DONE |
+| DecisionAction | APPROVE, REJECT, REQUEST_INFO, CORRECT_AMOUNT |
+
+시스템은 사용자 역할이 아니며 감사 로그 actor에 `system`으로 기록합니다. documents.type은 분류 전에는 비어 있습니다.
+
+### 5.2 인덱스와 제약
+
+| 대상 | 종류 | 목적 |
+| --- | --- | --- |
+| documents.file_hash | 일반 인덱스 | 중복 청구 탐지(R-03). 같은 파일 재업로드를 기록해야 하므로 유니크가 아님 |
+| pipeline_steps (content_hash, step) | 유니크 | 멱등 키. 내용으로만 결과가 정해지는 MASK, CLASSIFY, EXTRACT의 재실행 방지와 결과 재사용 |
+| pipeline_steps (document_id, step) | 유니크 | 문서 단위 멱등 키. 청구 세트에 따라 결과가 달라지는 VALIDATE, ROUTE, POST 포함 전 단계 |
+| extractions (document_id, run_no) | 유니크 | 2회 추출의 회차 중복 방지 |
+| validations (document_id, rule_id) | 유니크 | 규칙별 결과 1건 |
+| audit_logs.document_id | 일반 인덱스 | 문서별 감사 로그 조회. 문서 삭제와 무관하게 보존하도록 외래키를 두지 않음 |
+
+content_hash는 내용 단계에만 문서의 file_hash를 넣고 문서 단계에는 비워 둡니다. Postgres 유니크 제약은 NULL끼리 충돌하지 않으므로 부분 인덱스 없이 두 멱등 규칙이 함께 성립합니다.
 
 ## 6. 합성 데이터와 평가
 
