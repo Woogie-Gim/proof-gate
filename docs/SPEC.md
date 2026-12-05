@@ -35,6 +35,28 @@ MVP는 보험 청구 한 흐름이 업로드부터 승인과 모의 시스템 �
 | 진료비 영수증 | 의료기관, 진료일, 환자명, 납부 금액 |
 | 통장 사본 | 예금주, 마스킹된 계좌번호 |
 
+### 3.1 추출 스키마
+
+packages/schema의 Zod 스키마가 기준이며 `type` 필드로 문서 유형을 판별합니다.
+
+| type | 필드 키 |
+| --- | --- |
+| CLAIM_FORM | claimant, claimDate, claimAmount, accountHolder |
+| ITEMIZED_BILL | hospital, treatmentDate, items[{ name, amount }], total |
+| RECEIPT | hospital, treatmentDate, patientName, paidAmount |
+| BANK_COPY | accountHolder, maskedAccountNumber |
+
+| 값 형식 | 규칙 |
+| --- | --- |
+| 금액 | 원 단위 0 이상 정수 |
+| 날짜 | ISO 8601 날짜 문자열(YYYY-MM-DD), 존재하지 않는 날짜 거부 |
+| 이름과 기관명 | 앞뒤 공백 제거 후 1자 이상 |
+| 마스킹된 계좌번호 | 숫자, 하이픈, `*`만 허용하고 `*`를 1개 이상 포함 |
+
+- 위 필드는 모두 필수 키입니다. 키가 빠지면 스키마 위반으로 보고 추출을 재시도합니다.
+- 모델이 읽지 못한 값은 `null`로 둡니다. 빈 문자열이나 0으로 대체하지 않습니다. `null` 필드는 신뢰도 0으로 계산해 검수 큐로 보냅니다.
+- 필드 간 관계(합계 일치, 날짜 선후)는 스키마가 아니라 4절 검증 규칙에서 판정합니다. 불일치 서류도 스키마는 통과해야 규칙이 사유 코드를 붙일 수 있습니다.
+
 ## 4. 검증 규칙
 
 | ID | 규칙 | 위반 시 |
