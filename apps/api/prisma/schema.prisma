@@ -1,0 +1,261 @@
+// ProofGate DB 스키마, 기준 문서는 docs/SPEC.md 5절
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ── 열거형 ──────────────────────────────────────────────
+
+enum UserRole {
+  UPLOADER
+  REVIEWER
+  ADMIN
+}
+
+enum ClaimStatus {
+  OPEN
+  CLOSED
+}
+
+enum DocumentType {
+  CLAIM_FORM
+  ITEMIZED_BILL
+  RECEIPT
+  BANK_COPY
+}
+
+enum DocumentStatus {
+  UPLOADED
+  MASKED
+  CLASSIFIED
+  EXTRACTED
+  VALIDATED
+  AUTO_APPROVED
+  NEEDS_REVIEW
+  APPROVED
+  REJECTED
+  POSTED
+  WAITING
+}
+
+enum PipelineStepName {
+  MASK
+  CLASSIFY
+  EXTRACT
+  VALIDATE
+  ROUTE
+  POST
+}
+
+enum StepStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+enum ReviewStatus {
+  OPEN
+  IN_PROGRESS
+  DONE
+}
+
+enum DecisionAction {
+  APPROVE
+  REJECT
+  REQUEST_INFO
+  CORRECT_AMOUNT
+}
+
+// ── 사용자와 청구 ───────────────────────────────────────
+
+model User {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  name      String
+  role      UserRole
+  createdAt DateTime @default(now()) @map("created_at")
+
+  assignedTasks ReviewTask[]
+  decisions     Decision[]
+
+  @@map("users")
+}
+
+// 서류 세트 단위, 필수서류(R-02)와 중복(R-03) 검증 기준
+model Claim {
+  id        String      @id @default(uuid(7)) @db.Uuid
+  status    ClaimStatus @default(OPEN)
+  createdAt DateTime    @default(now()) @map("created_at")
+
+  documents Document[]
+
+  @@map("claims")
+}
+
+// ── 문서와 파이프라인 ───────────────────────────────────
+
+model Document {
+  id          String         @id @default(uuid(7)) @db.Uuid
+  claimId     String         @map("claim_id") @db.Uuid
+  // 분류 전에는 null
+  type        DocumentType?
+  status      DocumentStatus @default(UPLOADED)
+  // 원본 파일 SHA-256 hex
+  fileHash    String         @map("file_hash") @db.VarChar(64)
+  s3Key       String         @map("s3_key")
+  maskedS3Key String?        @map("masked_s3_key")
+  createdAt   DateTime       @default(now()) @map("created_at")
+  updatedAt   DateTime       @updatedAt @map("updated_at")
+
+  claim         Claim          @relation(fields: [claimId], references: [id])
+  pipelineSteps PipelineStep[]
+  extractions   Extraction[]
+  validations   Validation[]
+  reviewTasks   ReviewTask[]
+  decisions     Decision[]
+
+  // 중복 업로드도 기록해야 하므로 유니크가 아닌 탐지용 인덱스
+  @@index([fileHash])
+  @@index([claimId])
+  @@index([status])
+  @@map("documents")
+}
+
+// 단계 실행 기록이자 멱등 키
+// MASK, CLASSIFY, EXTRACT는 contentHash에 fileHash를 넣어 같은 내용의 결과를 재사용
+// VALIDATE, ROUTE, POST는 contentHash를 비워 문서 단위로만 멱등 처리
+model PipelineStep {
+  id          String           @id @default(uuid(7)) @db.Uuid
+  documentId  String           @map("document_id") @db.Uuid
+  step        PipelineStepName
+  contentHash String?          @map("content_hash") @db.VarChar(64)
+  status      StepStatus       @default(RUNNING)
+  result      Json?
+  error       String?
+  attempts    Int              @default(1)
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  document Document @relation(fields: [documentId], references: [id])
+
+  // NULL끼리는 충돌하지 않아 문서 단계 행은 이 제약에 걸리지 않음
+  @@unique([contentHash, step])
+  @@unique([documentId, step])
+  @@map("pipeline_steps")
+}
+
+model Extraction {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  documentId      String   @map("document_id") @db.Uuid
+  // 동일 문서 2회 추출 회차, 1 또는 2
+  runNo           Int      @map("run_no")
+  fields          Json
+  fieldConfidence Json     @map("field_confidence")
+  model           String
+  promptVersion   String   @map("prompt_version")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  document Document @relation(fields: [documentId], references: [id])
+
+  @@unique([documentId, runNo])
+  @@map("extractions")
+}
+
+model Validation {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  documentId String   @map("document_id") @db.Uuid
+  // SPEC 4절 규칙 ID, 예: R-01
+  ruleId     String   @map("rule_id") @db.VarChar(16)
+  passed     Boolean
+  detail     Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  document Document @relation(fields: [documentId], references: [id])
+
+  @@unique([documentId, ruleId])
+  @@map("validations")
+}
+
+// ── 검수와 결정 ─────────────────────────────────────────
+
+model ReviewTask {
+  id         String       @id @default(uuid(7)) @db.Uuid
+  documentId String       @map("document_id") @db.Uuid
+  // 위반 심각도, 금액, 대기 시간 가중 합산값
+  priority   Float        @default(0)
+  // 사유 코드 배열, 예: ["R-01", "LOW_CONFIDENCE"]
+  reasons    Json
+  status     ReviewStatus @default(OPEN)
+  assignedTo String?      @map("assigned_to") @db.Uuid
+  createdAt  DateTime     @default(now()) @map("created_at")
+  updatedAt  DateTime     @updatedAt @map("updated_at")
+
+  document Document @relation(fields: [documentId], references: [id])
+  assignee User?    @relation(fields: [assignedTo], references: [id])
+
+  @@index([documentId])
+  @@index([status, priority(sort: Desc)])
+  @@map("review_tasks")
+}
+
+model Decision {
+  id         String         @id @default(uuid(7)) @db.Uuid
+  documentId String         @map("document_id") @db.Uuid
+  decidedBy  String         @map("decided_by") @db.Uuid
+  action     DecisionAction
+  note       String?
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  document Document @relation(fields: [documentId], references: [id])
+  decider  User     @relation(fields: [decidedBy], references: [id])
+
+  @@index([documentId])
+  @@map("decisions")
+}
+
+// ── 운영 ────────────────────────────────────────────────
+
+// 문서 삭제와 무관하게 보존하도록 외래키 없이 인덱스만 둠
+model AuditLog {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  // 사용자 id 또는 system
+  actor         String
+  action        String
+  // 설정 변경처럼 문서와 무관한 동작은 null
+  documentId    String?  @map("document_id") @db.Uuid
+  model         String?
+  promptVersion String?  @map("prompt_version")
+  inputHash     String?  @map("input_hash") @db.VarChar(64)
+  result        Json?
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@index([documentId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// 임계값, 자동 승인 한도 등 키값 설정
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("settings")
+}
+
+model EvalRun {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  dataset   String
+  threshold Decimal  @db.Decimal(4, 3)
+  metrics   Json
+  // 모델 호출 비용 합계, USD
+  cost      Decimal  @db.Decimal(10, 4)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("eval_runs")
+}
