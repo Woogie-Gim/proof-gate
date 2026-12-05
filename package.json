@@ -1,5 +1,23 @@
 {
   "name": "proof-gate",
   "version": "0.0.0",
-  "private": true
+  "private": true,
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "db:generate": "pnpm -r --if-present db:generate",
+    "db:validate": "pnpm -r --if-present db:validate",
+    "lint": "eslint .",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test",
+    "check": "pnpm db:generate && pnpm db:validate && pnpm typecheck && pnpm lint && pnpm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0"
+  }
 }

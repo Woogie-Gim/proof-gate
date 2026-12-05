@@ -1,0 +1,52 @@
+# 모의 응답 기반 정적 검사와 단위 테스트, 시크릿과 실모델 호출 없음
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MOCK_LLM: "true"
+  # prisma.config.ts 로드용 로컬 기본값, CI 단계는 DB에 접속하지 않음
+  DATABASE_URL: postgresql://proofgate:proofgate@localhost:5432/proofgate
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # 버전은 package.json packageManager 필드 기준
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Prisma generate
+        run: pnpm db:generate
+
+      - name: Prisma validate
+        run: pnpm db:validate
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Test
+        run: pnpm test

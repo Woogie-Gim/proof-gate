@@ -40,13 +40,13 @@ async function expectUniqueViolation(label: string, run: (tx: Tx, arm: () => voi
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
       if (!armed) {
-        throw new Error(`실패  ${label}: 허용되어야 할 쿼리에서 유니크 위반`);
+        throw new Error(`실패  ${label}: 허용되어야 할 쿼리에서 유니크 위반`, { cause: error });
       }
       console.log(`통과  ${label} -> P2002`);
       return;
     }
     if (error instanceof UnexpectedSuccess) {
-      throw new Error(`실패  ${label}: 유니크 위반이 발생하지 않음`);
+      throw new Error(`실패  ${label}: 유니크 위반이 발생하지 않음`, { cause: error });
     }
     throw error;
   }

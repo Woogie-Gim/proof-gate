@@ -8,8 +8,9 @@ import { PIPELINE_QUEUE } from '../queue/queue.constants';
 export class PipelineProcessor extends WorkerHost {
   private readonly logger = new Logger(PipelineProcessor.name);
 
-  override async process(job: Job): Promise<void> {
+  override process(job: Job): Promise<void> {
     this.logger.log(`잡 수신 name=${job.name} id=${job.id ?? 'unknown'}`);
+    return Promise.resolve();
   }
 
   @OnWorkerEvent('ready')

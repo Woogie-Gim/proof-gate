@@ -25,6 +25,9 @@ docker compose up -d      # Postgres, Redis 기동 (S3 호환 로컬 스토리�
 pnpm --filter api dev     # API 개발 서버
 pnpm --filter web dev     # 웹 개발 서버
 pnpm --filter eval run    # 평가 실행 (기본은 모의 응답)
+pnpm run check            # CI와 같은 순서로 generate, validate, typecheck, lint, test
+pnpm --filter api db:migrate  # Prisma 마이그레이션 생성과 적용
+pnpm --filter api db:check    # DB 연결과 멱등 제약 확인
 ```
 
 ## 코딩 규칙
