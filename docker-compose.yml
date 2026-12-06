@@ -21,7 +21,44 @@ services:
     ports:
       - "6379:6379"
 
-  # S3 호환 로컬 스토리지는 W2에 SeaweedFS로 추가 예정
+  # master, volume, filer, S3 게이트웨이를 단일 프로세스로 실행, 호스트에는 S3 포트만 공개
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.56
+    command: server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0 -s3 -s3.port=8333
+    environment:
+      # S3 설정 파일이 없을 때 이 키로 관리자 자격 증명 생성, 값은 .env의 S3 키와 공유
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-local-access-key}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-local-secret-key}
+    ports:
+      - "8333:8333"
+    volumes:
+      - seaweeddata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8333/healthz > /dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # 버킷이 없을 때만 생성하는 일회성 작업, 재실행해도 결과 동일
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:4.56
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    environment:
+      BUCKET: ${S3_BUCKET:-proofgate}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        if echo "s3.bucket.list" | weed shell -master=seaweedfs:9333 | grep -qw "$$BUCKET"; then
+          echo "bucket $$BUCKET exists"
+        else
+          echo "s3.bucket.create -name $$BUCKET" | weed shell -master=seaweedfs:9333
+          echo "bucket $$BUCKET created"
+        fi
+    restart: "no"
 
 volumes:
   pgdata:
+  seaweeddata:
