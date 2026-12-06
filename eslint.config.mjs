@@ -5,15 +5,15 @@ import tseslint from 'typescript-eslint';
 
 export default defineConfig(
   {
-    ignores: ['**/node_modules/**', '**/dist/**', '**/coverage/**', '**/src/generated/**', 'eslint.config.mjs'],
+    ignores: ['**/node_modules/**', '**/dist/**', '**/coverage/**', '**/src/generated/**', 'packages/eval/out/**', 'eslint.config.mjs'],
   },
   js.configs.recommended,
   tseslint.configs.recommendedTypeChecked,
   {
-    files: ['apps/api/**/*.ts', 'packages/schema/**/*.ts'],
+    files: ['apps/api/**/*.ts', 'packages/schema/**/*.ts', 'packages/eval/**/*.ts'],
     languageOptions: {
       parserOptions: {
-        project: ['apps/api/tsconfig.json', 'apps/api/tsconfig.scripts.json', 'packages/schema/tsconfig.json'],
+        project: ['apps/api/tsconfig.json', 'apps/api/tsconfig.scripts.json', 'packages/schema/tsconfig.json', 'packages/eval/tsconfig.json'],
         tsconfigRootDir: import.meta.dirname,
       },
     },
