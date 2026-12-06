@@ -2,10 +2,11 @@ import { Module } from '@nestjs/common';
 import { AppConfigModule } from './config/config.module';
 import { HealthController } from './health/health.controller';
 import { PrismaModule } from './prisma/prisma.module';
+import { StorageModule } from './storage/storage.module';
 
 // HTTP 진입점 루트 모듈
 @Module({
-  imports: [AppConfigModule, PrismaModule],
+  imports: [AppConfigModule, PrismaModule, StorageModule],
   controllers: [HealthController],
 })
 export class AppModule {}
