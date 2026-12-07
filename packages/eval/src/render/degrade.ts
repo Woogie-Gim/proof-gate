@@ -169,6 +169,8 @@ export async function applyDegradation(png: Buffer, params: DegradationParams): 
   const size = degradedSize(width, height, params);
   return sharp(pixels.data, { raw: { width: pixels.width, height: pixels.height, channels: 1 } })
     .extract({ left: crop.left, top: crop.top, width: size.width, height: size.height })
+    // raw 1채널 입력도 명시하지 않으면 sRGB 3채널로 저장됨
+    .toColourspace('b-w')
     .png()
     .toBuffer();
 }
