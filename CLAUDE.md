@@ -26,6 +26,8 @@ pnpm --filter api dev     # API 개발 서버
 pnpm --filter web dev     # 웹 개발 서버
 pnpm --filter eval run    # 평가 실행 (기본은 모의 응답)
 pnpm --filter eval generate -- --seed 42  # 합성 청구 세트 정답 라벨 생성 (packages/eval/out)
+pnpm --filter eval render -- --seed 42    # 서류 PNG와 PDF 열화 3단계 렌더 (out/render, --limit으로 세트 수 제한)
+pnpm --filter eval test:render            # Playwright Chromium이 필요한 렌더 테스트 (CI 제외, 브라우저 없으면 건너뜀)
 pnpm run check            # CI와 같은 순서로 generate, validate, typecheck, lint, test
 pnpm --filter api db:migrate  # Prisma 마이그레이션 생성과 적용
 pnpm --filter api db:check    # DB 연결과 멱등 제약 확인
