@@ -13,7 +13,7 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.config.json",
     "test": "vitest run",
     "test:render": "vitest run --config vitest.browser.config.ts",
     "generate": "tsx src/cli.ts",

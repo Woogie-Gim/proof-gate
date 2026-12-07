@@ -13,7 +13,7 @@ export default defineConfig(
     files: ['apps/api/**/*.ts', 'packages/schema/**/*.ts', 'packages/eval/**/*.ts'],
     languageOptions: {
       parserOptions: {
-        project: ['apps/api/tsconfig.json', 'apps/api/tsconfig.scripts.json', 'packages/schema/tsconfig.json', 'packages/eval/tsconfig.json'],
+        project: ['apps/api/tsconfig.json', 'apps/api/tsconfig.scripts.json', 'packages/schema/tsconfig.json', 'packages/eval/tsconfig.json', 'packages/eval/tsconfig.config.json'],
         tsconfigRootDir: import.meta.dirname,
       },
     },
