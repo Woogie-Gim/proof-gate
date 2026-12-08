@@ -138,6 +138,10 @@ model PipelineStep {
   result      Json?
   error       String?
   attempts    Int              @default(1)
+  // 이번 시도 시작 시각, 오래된 RUNNING 행을 넘겨받는 기준
+  startedAt   DateTime         @default(now()) @map("started_at")
+  // 성공 또는 실패로 끝난 시각, 실행 중이면 null
+  finishedAt  DateTime?        @map("finished_at")
   createdAt   DateTime         @default(now()) @map("created_at")
   updatedAt   DateTime         @updatedAt @map("updated_at")
 
