@@ -3,6 +3,7 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { RedisOptions } from 'bullmq';
 import type { Env } from '../config/env';
+import { PipelineQueueService } from './pipeline-queue.service';
 import { PIPELINE_QUEUE } from './queue.constants';
 
 // redis://user:pass@host:port/db 형식을 ioredis 옵션으로 변환
@@ -18,7 +19,7 @@ function toRedisOptions(redisUrl: string): RedisOptions {
   };
 }
 
-// Redis 연결과 파이프라인 큐 등록
+// Redis 연결, 파이프라인 큐 등록과 단계 잡 등록 서비스
 @Module({
   imports: [
     BullModule.forRootAsync({
@@ -29,6 +30,7 @@ function toRedisOptions(redisUrl: string): RedisOptions {
     }),
     BullModule.registerQueue({ name: PIPELINE_QUEUE }),
   ],
-  exports: [BullModule],
+  providers: [PipelineQueueService],
+  exports: [BullModule, PipelineQueueService],
 })
 export class QueueModule {}
