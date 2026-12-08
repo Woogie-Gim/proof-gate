@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+// 0 이상 1 이하 비율
+const rateSchema = z.coerce.number().min(0).max(1).default(0);
+
 // .env.example 키 기준 환경변수 스키마
 export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -17,6 +20,18 @@ export const envSchema = z.object({
   // 모의 응답 기본값 true, 실모델은 명시적으로 false 지정
   MOCK_LLM: z.stringbool().default(true),
   ANTHROPIC_API_KEY: z.string().optional(),
+  // 모의 제공자가 파일 해시로 정답 라벨을 찾는 픽스처 인덱스 JSON 경로
+  // 빈 문자열은 미설정으로 취급
+  MOCK_FIXTURES_PATH: z.string().optional().transform((value) => value || undefined),
+  // 모의 오류 주입 시드와 종류별 비율, SPEC 7.3
+  MOCK_ERROR_SEED: z.coerce.number().int().nonnegative().default(42),
+  MOCK_ERROR_RATE_VALUE_CHANGE: rateSchema,
+  MOCK_ERROR_RATE_NULL_FIELD: rateSchema,
+  MOCK_ERROR_RATE_FORMAT: rateSchema,
+  MOCK_ERROR_RATE_RUN_MISMATCH: rateSchema,
+  MOCK_ERROR_RATE_MISCLASSIFY: rateSchema,
+  // settings.confidence_threshold가 없을 때 쓰는 문서 신뢰도 임계값
+  CONFIDENCE_THRESHOLD_DEFAULT: z.coerce.number().min(0).max(1).default(0.8),
 }).refine((env) => env.MOCK_LLM || Boolean(env.ANTHROPIC_API_KEY), {
   message: 'MOCK_LLM=false이면 ANTHROPIC_API_KEY 필요',
   path: ['ANTHROPIC_API_KEY'],

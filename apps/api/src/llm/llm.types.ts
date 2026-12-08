@@ -1,0 +1,24 @@
+import type { DocumentType } from '@proofgate/schema';
+
+// 분류와 추출 제공자 공통 입력, 모델에는 마스킹본 바이트만 전달
+export interface LlmInput {
+  fileHash: string;
+  bytes: Uint8Array;
+  mimeType: string;
+}
+
+// 재시도 호출 정보, feedback은 직전 출력의 스키마 오류 요약
+export interface CallContext {
+  attempt: number;
+  feedback?: string;
+}
+
+// 출력은 검증 전 원시값, 사용 전 반드시 Zod 스키마로 검증
+export interface LlmProvider {
+  readonly model: string;
+  readonly promptVersion: string;
+  classify(input: LlmInput, context: CallContext): Promise<unknown>;
+  extract(input: LlmInput, type: DocumentType, runNo: number, context: CallContext): Promise<unknown>;
+}
+
+export const LLM_PROVIDER = Symbol('LLM_PROVIDER');
