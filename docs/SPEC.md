@@ -76,7 +76,7 @@ packages/schema의 Zod 스키마가 기준이며 `type` 필드로 문서 유형�
 | users | id, name, role |
 | claims | id, status, created_at |
 | documents | id, claim_id(FK), type, status, file_hash, s3_key, masked_s3_key, created_at, updated_at |
-| pipeline_steps | id, document_id(FK), step, content_hash, status, result(json), error, attempts, created_at, updated_at |
+| pipeline_steps | id, document_id(FK), step, content_hash, status, result(json), error, attempts, started_at, finished_at, created_at, updated_at |
 | extractions | id, document_id, run_no, fields(json), field_confidence(json), model, prompt_version, created_at |
 | validations | id, document_id, rule_id, passed, detail, created_at |
 | review_tasks | id, document_id, priority, reasons(json), status, assigned_to, created_at, updated_at |
@@ -184,7 +184,90 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 | 건당 비용 | 모델 호출 비용 / 처리 건수 | 기준선 측정 후 설정 |
 | 평균 처리 시간 | 업로드부터 결과까지 | 기준선 측정 후 설정 |
 
-## 7. 화면
+## 7. 파이프라인 실행
+
+업로드부터 분기까지의 실행 규칙입니다. 7.5의 임시 구현은 표에 적은 주차에 교체합니다.
+
+### 7.1 흐름과 상태 전이
+
+| 순서 | 단계 | 처리 | 성공 시 문서 상태 |
+| --- | --- | --- | --- |
+| 1 | 업로드 | POST /documents로 파일 1~10개 수신, 파일별 sha256 계산, `originals/` 저장, 트랜잭션으로 claim 1건과 documents N건 생성, 커밋 후 문서별 MASK 잡 등록 | UPLOADED |
+| 2 | MASK | 마스킹본을 `masked/` 키에 저장, masked_s3_key 기록 | MASKED |
+| 3 | CLASSIFY | 마스킹본으로 문서 유형 판별, documents.type 기록 | CLASSIFIED |
+| 4 | EXTRACT | 분류된 유형의 스키마로 2회 추출, 회차별 extractions 기록, 필드 신뢰도 산출 | EXTRACTED |
+| 5 | VALIDATE | claim의 모든 문서가 EXTRACTED 이상이 된 뒤 문서별로 실행, 규칙 결과를 validations에 기록 | VALIDATED |
+| 6 | ROUTE | 위반과 신뢰도로 분기, NEEDS_REVIEW면 review_tasks 생성 | AUTO_APPROVED 또는 NEEDS_REVIEW |
+
+- 한 번의 업로드 요청이 claim 하나이며 문서 세트는 업로드 시점에 고정됩니다. 보완 서류 추가(WAITING)는 W6에서 다룹니다.
+- 각 단계는 결과를 DB에 기록한 뒤 다음 단계 잡을 등록합니다. EXTRACT를 끝낸 문서는 상태를 커밋한 뒤 claim의 모든 문서가 EXTRACTED 이상인지 확인하고, 그렇다면 claim 전체의 VALIDATE 잡을 등록합니다. 커밋 후 확인하므로 마지막에 끝난 문서가 반드시 등록하며, 중복 등록은 잡 ID와 단계 행이 막습니다.
+- 마스킹(모의): 합성 서류는 이미 가짜 값이므로 원본 바이트를 마스킹본 키로 복사만 합니다. 실제 마스킹은 실모델 연동 이후에 구현합니다.
+- 청구 단위 상태 enum이 없으므로 문서 중 하나라도 NEEDS_REVIEW면 그 세트를 NEEDS_REVIEW로 집계합니다.
+
+### 7.2 단계 실행과 멱등성
+
+단계 행은 내용 단계(MASK, CLASSIFY, EXTRACT)는 `(content_hash = file_hash, step)`으로, 문서 단계(VALIDATE, ROUTE)는 `(document_id, step)`으로 찾습니다. 재시도와 재처리는 새 행을 넣지 않고 같은 행을 갱신합니다.
+
+| 기존 행 | 동작 |
+| --- | --- |
+| 없음 | insert (RUNNING, attempts 1, started_at 현재 시각) |
+| SUCCEEDED | 실행하지 않고 저장된 result 재사용, 감사 로그 `STEP_REUSED` |
+| FAILED, 또는 started_at이 5분 이상 지난 RUNNING | 같은 행 update (RUNNING, attempts + 1, started_at 갱신, error와 finished_at 비움) |
+| 5분 이내의 RUNNING | 실행하지 않음 (다른 워커가 처리 중) |
+
+- 실행이 끝나면 SUCCEEDED, result, finished_at을 쓰고, 실패하면 FAILED, error, finished_at을 쓴 뒤 예외를 다시 던져 큐 재시도에 맡깁니다.
+- insert가 유니크 제약에 걸리면(동시 실행) 행을 다시 읽어 위 표대로 판단합니다.
+- 같은 파일을 다른 문서로 다시 올리면 내용 단계는 원 문서의 행을 재사용하므로 모델을 다시 부르지 않고 새 행도 생기지 않습니다. 문서 단계는 새 문서마다 실행합니다.
+- 이미 끝난 문서의 잡을 다시 등록하면 모든 단계가 `STEP_REUSED`로 지나가고 attempts는 바뀌지 않습니다.
+- 감사 로그: 단계 전이마다 actor `system`으로 `STEP_STARTED`, `STEP_SUCCEEDED`, `STEP_FAILED`, `STEP_REUSED`, `STATUS_CHANGED`를 기록합니다. 모델 단계는 model과 prompt_version을, 모든 단계는 input_hash에 file_hash를 남깁니다.
+
+### 7.3 모의 LLM 제공자
+
+`MOCK_LLM=true`일 때 쓰는 제공자로, 실모델과 같은 인터페이스(분류, 추출)를 가집니다. 이미지를 읽지 않고 파일 해시로 정답 라벨을 찾는 픽스처 인덱스(`MOCK_FIXTURES_PATH`)를 씁니다. 인덱스에 없는 파일은 분류 단계에서 실패합니다. model은 `mock`, prompt_version은 `mock-v1`입니다.
+
+- 기본 동작: 분류는 정답 문서 유형, 추출은 정답 라벨을 그대로 돌려줍니다.
+- 출력 검증: 모든 출력은 @proofgate/schema Zod 스키마로 검증합니다. 형식 위반이면 오류 내용을 붙여 1회 재시도하고, 재시도도 실패하면 그 회차는 스키마 위반(SCHEMA_INVALID)으로 기록하고 모든 필드를 `null`로 봅니다.
+- 2회 추출: 같은 입력으로 회차 1, 2를 호출해 비교합니다.
+
+오류 주입은 문서별로 시드, 파일 해시, 오류 종류(필요하면 회차와 시도)로 파생한 난수로 정하므로 같은 시드면 같은 결과가 나옵니다. 종류별 비율은 환경변수로 받고 기본값은 0입니다.
+
+| 종류 | 환경변수 | 동작 |
+| --- | --- | --- |
+| 값 변경 | MOCK_ERROR_RATE_VALUE_CHANGE | 필드 하나를 두 회차 모두 같은 오답으로 바꿈 (금액 10~30% 증감, 텍스트 1자 교체, 날짜 1~5일 이동). 체계적 오독이라 회차 비교로 잡히지 않음 |
+| null | MOCK_ERROR_RATE_NULL_FIELD | 필드 하나를 두 회차 모두 null로 둠 |
+| 형식 위반 | MOCK_ERROR_RATE_FORMAT | 시도마다 독립으로 금액 필드를 `"48,000원"` 같은 문자열로 출력해 Zod 실패 유발 |
+| 회차 불일치 | MOCK_ERROR_RATE_RUN_MISMATCH | 회차 2에서만 필드 하나를 바꿈 |
+| 오분류 | MOCK_ERROR_RATE_MISCLASSIFY | 분류가 다른 유형을 돌려줌. 그 유형으로 추출하면 모든 필드를 null로 돌려줌 |
+
+### 7.4 검증, 신뢰도, 분기
+
+- 검증: R-01만 실행합니다. 세부내역서 항목 합계와 청구서 청구 금액을 비교하고 결과를 두 문서 모두에 기록합니다. 두 문서 중 하나가 없거나 값이 null이면 판정 불가로 보고 passed=true, detail.applicable=false로 기록합니다.
+- 필드 신뢰도: 두 회차 값이 같고 null이 아니면 1.0, 값이 다르면 0.5, 어느 회차든 null이면 0입니다. 배열 필드(items)는 전체를 깊게 비교합니다.
+- 문서 신뢰도: 핵심 필드 신뢰도의 최솟값입니다. 핵심 필드는 문서 유형별 전 필드입니다.
+- 임계값: settings의 `confidence_threshold`를 읽고, 없으면 환경변수 `CONFIDENCE_THRESHOLD_DEFAULT`(기본 0.8)를 씁니다.
+- 분기: 아래 순서로 판정하고 해당하는 사유 코드를 모두 붙입니다.
+
+| 조건 | 사유 코드 | 결과 |
+| --- | --- | --- |
+| 규칙 위반 있음 | 규칙 ID (예: R-01) | NEEDS_REVIEW |
+| 추출 회차가 스키마 위반 | SCHEMA_INVALID | NEEDS_REVIEW |
+| null 필드 있음 | NULL_FIELD | NEEDS_REVIEW |
+| 문서 신뢰도 < 임계값 | LOW_CONFIDENCE | NEEDS_REVIEW |
+| 해당 없음 | 없음 | AUTO_APPROVED |
+
+### 7.5 임시 구현과 교체 주차
+
+| 대상 | 현재 구현 | 교체 내용 | 주차 | 위치 |
+| --- | --- | --- | --- | --- |
+| 마스킹 | 원본 복사 | 민감 필드 마스킹 | W3 이후 | apps/api/src/pipeline/pipeline.processor.ts |
+| LLM 제공자 | 모의 제공자 | Claude API 제공자 | W3 | apps/api/src/llm |
+| 규칙 | R-01만 실행 | R-02~R-07 추가, 청구 세트 단위 판정 | W4 | apps/api/src/rules |
+| 필드 신뢰도 | 회차 일치와 null만 사용 | 규칙 통과 여부, 모델 자기평가 조합 | W5 | apps/api/src/confidence |
+| 핵심 필드 | 유형별 전 필드 | 평가 결과로 선정 | W5 | apps/api/src/confidence |
+| 분기 | 7.4 표 | 자동 승인 한도(R-05), 튜닝된 임계값 | W4, W5 | apps/api/src/routing |
+| 검수 우선순위 | 0 고정 | 심각도, 금액, 대기 시간 가중 합산 | W6 | apps/api/src/pipeline/pipeline.processor.ts |
+
+## 8. 화면
 
 시안: https://claude.ai/artifact/DzbBHH3coz51VudoF5MpbG
 
