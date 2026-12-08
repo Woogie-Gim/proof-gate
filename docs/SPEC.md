@@ -203,6 +203,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 - 각 단계는 결과를 DB에 기록한 뒤 다음 단계 잡을 등록합니다. EXTRACT를 끝낸 문서는 상태를 커밋한 뒤 claim의 모든 문서가 EXTRACTED 이상인지 확인하고, 그렇다면 claim 전체의 VALIDATE 잡을 등록합니다. 커밋 후 확인하므로 마지막에 끝난 문서가 반드시 등록하며, 중복 등록은 잡 ID와 단계 행이 막습니다.
 - 마스킹(모의): 합성 서류는 이미 가짜 값이므로 원본 바이트를 마스킹본 키로 복사만 합니다. 실제 마스킹은 실모델 연동 이후에 구현합니다.
 - 청구 단위 상태 enum이 없으므로 문서 중 하나라도 NEEDS_REVIEW면 그 세트를 NEEDS_REVIEW로 집계합니다.
+- 한계: claim의 문서 하나가 EXTRACTED 전에 최종 실패(큐 재시도 소진)하면 그 claim은 VALIDATE로 넘어가지 않습니다. 실패 문서의 검수 큐 이관은 W6에서 다룹니다.
 
 ### 7.2 단계 실행과 멱등성
 
@@ -217,7 +218,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 - 실행이 끝나면 SUCCEEDED, result, finished_at을 쓰고, 실패하면 FAILED, error, finished_at을 쓴 뒤 예외를 다시 던져 큐 재시도에 맡깁니다.
 - insert가 유니크 제약에 걸리면(동시 실행) 행을 다시 읽어 위 표대로 판단합니다.
-- 같은 파일을 다른 문서로 다시 올리면 내용 단계는 원 문서의 행을 재사용하므로 모델을 다시 부르지 않고 새 행도 생기지 않습니다. 문서 단계는 새 문서마다 실행합니다.
+- 같은 파일을 다른 문서로 다시 올리면 내용 단계는 원 문서의 행을 재사용하므로 모델을 다시 부르지 않고 새 행도 생기지 않습니다. 회차별 extractions 행도 원 문서에만 있고, 새 문서는 단계 result의 추출값을 씁니다. 문서 단계는 새 문서마다 실행합니다.
 - 이미 끝난 문서의 잡을 다시 등록하면 모든 단계가 `STEP_REUSED`로 지나가고 attempts는 바뀌지 않습니다.
 - 감사 로그: 단계 전이마다 actor `system`으로 `STEP_STARTED`, `STEP_SUCCEEDED`, `STEP_FAILED`, `STEP_REUSED`, `STATUS_CHANGED`를 기록합니다. 모델 단계는 model과 prompt_version을, 모든 단계는 input_hash에 file_hash를 남깁니다.
 
@@ -241,7 +242,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 ### 7.4 검증, 신뢰도, 분기
 
-- 검증: R-01만 실행합니다. 세부내역서 항목 합계와 청구서 청구 금액을 비교하고 결과를 두 문서 모두에 기록합니다. 두 문서 중 하나가 없거나 값이 null이면 판정 불가로 보고 passed=true, detail.applicable=false로 기록합니다.
+- 검증: R-01만 실행합니다. 세부내역서 항목 합계와 청구서 청구 금액을 비교하고 결과를 분류 결과가 청구서 또는 세부내역서인 문서에 기록합니다. 두 문서 중 하나가 없거나 값이 null이면 판정 불가로 보고 passed=true, detail.applicable=false로 기록합니다. 규칙에 쓰는 값은 1회차 추출값이고, 1회차가 스키마 위반이면 2회차 값입니다.
 - 필드 신뢰도: 두 회차 값이 같고 null이 아니면 1.0, 값이 다르면 0.5, 어느 회차든 null이면 0입니다. 배열 필드(items)는 전체를 깊게 비교합니다.
 - 문서 신뢰도: 핵심 필드 신뢰도의 최솟값입니다. 핵심 필드는 문서 유형별 전 필드입니다.
 - 임계값: settings의 `confidence_threshold`를 읽고, 없으면 환경변수 `CONFIDENCE_THRESHOLD_DEFAULT`(기본 0.8)를 씁니다.
@@ -259,13 +260,39 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 | 대상 | 현재 구현 | 교체 내용 | 주차 | 위치 |
 | --- | --- | --- | --- | --- |
-| 마스킹 | 원본 복사 | 민감 필드 마스킹 | W3 이후 | apps/api/src/pipeline/pipeline.processor.ts |
+| 마스킹 | 원본 복사 | 민감 필드 마스킹 | W3 이후 | apps/api/src/pipeline/pipeline.service.ts |
 | LLM 제공자 | 모의 제공자 | Claude API 제공자 | W3 | apps/api/src/llm |
 | 규칙 | R-01만 실행 | R-02~R-07 추가, 청구 세트 단위 판정 | W4 | apps/api/src/rules |
 | 필드 신뢰도 | 회차 일치와 null만 사용 | 규칙 통과 여부, 모델 자기평가 조합 | W5 | apps/api/src/confidence |
 | 핵심 필드 | 유형별 전 필드 | 평가 결과로 선정 | W5 | apps/api/src/confidence |
 | 분기 | 7.4 표 | 자동 승인 한도(R-05), 튜닝된 임계값 | W4, W5 | apps/api/src/routing |
-| 검수 우선순위 | 0 고정 | 심각도, 금액, 대기 시간 가중 합산 | W6 | apps/api/src/pipeline/pipeline.processor.ts |
+| 검수 우선순위 | 0 고정 | 심각도, 금액, 대기 시간 가중 합산 | W6 | apps/api/src/pipeline/pipeline.service.ts |
+
+### 7.6 통합 확인
+
+`pnpm --filter api flow:check`가 렌더한 PNG를 POST /documents로 올려 분기까지 완주시키고 세트별 최종 상태를 기대 분기와 비교합니다. 로컬 인프라가 필요하므로 `pnpm run check`와 CI에는 넣지 않습니다. 시나리오마다 파이프라인 테이블과 큐를 비우는데, 내용 단계 결과가 file_hash로 재사용되어 오류 주입 설정을 바꿔도 이전 결과가 나오기 때문입니다.
+
+- 기대 분기: 라벨 기대 분기와 별도로 현재 구현 기준 기대 분기(R-01 위반만 반영, 주입 시나리오는 검출이 보장되는 오류도 반영)를 비교합니다.
+- 중복 확인: 같은 세트를 다시 올려 새 claim과 documents가 생기고, 내용 단계 행이 늘지 않으며, 새 문서의 내용 단계 실행이 0건(모델 호출 없음)이고, 최종 상태가 같은지 확인합니다. 끝난 문서의 MASK 잡을 다시 등록하면 5개 단계가 모두 재사용되고 attempts와 상태가 그대로인지 확인합니다.
+
+seed 42, L2 PNG, 시나리오별 2세트(16세트, 문서 62건), 주입 비율 종류별 0.15의 결과입니다.
+
+| 확인 | 결과 |
+| --- | --- |
+| 주입 없음 | 16세트 모두 현재 구현 기준 기대와 일치. R-01 세트 2건은 NEEDS_REVIEW, R-02~R-07 세트 12건은 규칙 미구현으로 AUTO_APPROVED |
+| 중복 재업로드 | 내용 단계 행 12건 그대로, 내용 단계 실행 0건, STEP_REUSED 12건, 최종 상태 동일 |
+| 끝난 문서 재등록 | 5개 단계 재사용, 새 실행 0건, attempts와 상태 그대로 |
+
+| 주입 종류 | 주입 문서 | NEEDS_REVIEW | 통과 |
+| --- | --- | --- | --- |
+| 값 변경 | 9 | 1 | 8 |
+| null | 6 | 6 | 0 |
+| 형식 위반 (재시도까지 실패) | 1 | 1 | 0 |
+| 회차 불일치 | 10 | 10 | 0 |
+| 오분류 | 7 | 7 | 0 |
+
+- 두 회차가 같은 값 변경(체계적 오독)은 9건 중 8건이 자동 승인됩니다. 2회 추출 비교만으로는 잡을 수 없으므로 W4 교차 규칙(R-06, R-07 등)과 W5 신뢰도 신호 추가의 근거로 씁니다.
+- 오분류된 청구서나 세부내역서가 있으면 R-01이 판정 불가가 되어 R-01 사유 코드가 빠집니다. 문서는 NULL_FIELD로 검수 큐에 가지만 사유가 달라지므로, W4의 R-02(필수서류)가 유형 누락을 따로 잡아야 합니다.
 
 ## 8. 화면
 

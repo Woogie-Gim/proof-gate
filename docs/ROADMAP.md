@@ -54,12 +54,12 @@
   - [x] DB 스키마 (Prisma 스키마, 첫 마이그레이션, PrismaModule, 헬스체크 DB 확인)
   - [x] CI 초기 세팅 (ESLint, vitest, GitHub Actions, 로컬 통과)
   - [ ] CI 원격 첫 실행 확인 (push 후 GitHub Actions 통과 확인)
-- [ ] W2 합성 데이터와 모의 파이프라인
+- [x] W2 합성 데이터와 모의 파이프라인
   - [x] 로컬 S3 스토리지 (SeaweedFS compose, 버킷 자동 생성, 업로드와 다운로드 확인 스크립트)
   - [x] StorageService (AWS SDK v3, 문서 해시 기반 저장 키, 단위 테스트)
   - [x] 합성 라벨 생성기 (시드 기반, 정상과 R-01에서 R-07 위반 세트, 스키마 검증)
   - [x] 서류 렌더러 (HTML 템플릿과 Playwright, 열화 3단계, sharp 후처리, 브라우저 테스트 분리)
-  - [ ] 모의 응답 한 흐름 (업로드부터 분기까지 MOCK_LLM으로 완주)
+  - [x] 모의 응답 한 흐름 (POST /documents, 멱등 단계 실행기와 감사 로그, 오류 주입 모의 제공자, R-01과 2회 추출 신뢰도 분기, flow:check 통합 확인)
 - [ ] W3 실모델 연동
 - [ ] W4 규칙 검증과 평가 스크립트
 - [ ] W5 신뢰도와 평가셋 (게이트 1)
