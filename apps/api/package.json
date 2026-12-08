@@ -14,7 +14,8 @@
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:check": "tsx scripts/db-check.ts",
-    "s3:check": "tsx scripts/s3-check.ts"
+    "s3:check": "tsx scripts/s3-check.ts",
+    "flow:check": "nest build && tsx scripts/flow-check.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1185.0",
