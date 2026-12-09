@@ -82,6 +82,7 @@ packages/schema의 Zod 스키마가 기준이며 `type` 필드로 문서 유형�
 | review_tasks | id, document_id, priority, reasons(json), status, assigned_to, created_at, updated_at |
 | decisions | id, document_id, decided_by, action, note, created_at |
 | audit_logs | id, actor, action, document_id, model, prompt_version, input_hash, result(json), created_at |
+| llm_calls | id, document_id, step, model, prompt_version, input_tokens, output_tokens, cost_usd, latency_ms, success, created_at |
 | settings | key, value(json), updated_at (임계값, 자동 승인 한도) |
 | eval_runs | id, dataset, threshold, metrics(json), cost, created_at |
 
@@ -112,8 +113,12 @@ claim 단위로 여러 문서를 묶는 claims 테이블을 두고 documents.cla
 | extractions (document_id, run_no) | 유니크 | 2회 추출의 회차 중복 방지 |
 | validations (document_id, rule_id) | 유니크 | 규칙별 결과 1건 |
 | audit_logs.document_id | 일반 인덱스 | 문서별 감사 로그 조회. 문서 삭제와 무관하게 보존하도록 외래키를 두지 않음 |
+| llm_calls.created_at | 일반 인덱스 | 월 누적 비용 합계(월 상한 확인) |
+| llm_calls.document_id | 일반 인덱스 | 문서별 호출 조회. 평가 스크립트 호출은 문서가 없어 비워 두므로 외래키를 두지 않음 |
 
-content_hash는 내용 단계에만 문서의 file_hash를 넣고 문서 단계에는 비워 둡니다. Postgres 유니크 제약은 NULL끼리 충돌하지 않으므로 부분 인덱스 없이 두 멱등 규칙이 함께 성립합니다.
+content_hash는 내용 단계에만 넣고 문서 단계에는 비워 둡니다. 계산식은 7.2를 따릅니다. Postgres 유니크 제약은 NULL끼리 충돌하지 않으므로 부분 인덱스 없이 두 멱등 규칙이 함께 성립합니다.
+
+llm_calls는 감사 로그와 별도로 모델 API 호출 시도 1건마다 1행을 남깁니다. 형식 위반 재시도와 API 오류 재시도도 각각 1행이며, 실패한 시도는 success=false이고 응답 토큰이 없으면 토큰과 비용을 0으로 둡니다. cost_usd는 USD 소수 6자리이며 월 상한 확인은 이 테이블의 UTC 월 합계로 합니다. 모의 제공자는 외부 호출이 없으므로 기록하지 않습니다.
 
 ## 6. 합성 데이터와 평가
 
@@ -186,7 +191,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 ## 7. 파이프라인 실행
 
-업로드부터 분기까지의 실행 규칙입니다. 7.5의 임시 구현은 표에 적은 주차에 교체합니다.
+업로드부터 분기까지의 실행 규칙입니다. 7.6의 임시 구현은 표에 적은 주차에 교체합니다.
 
 ### 7.1 흐름과 상태 전이
 
@@ -194,20 +199,31 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 | --- | --- | --- | --- |
 | 1 | 업로드 | POST /documents로 파일 1~10개 수신, 파일별 sha256 계산, `originals/` 저장, 트랜잭션으로 claim 1건과 documents N건 생성, 커밋 후 문서별 MASK 잡 등록 | UPLOADED |
 | 2 | MASK | 마스킹본을 `masked/` 키에 저장, masked_s3_key 기록 | MASKED |
-| 3 | CLASSIFY | 마스킹본으로 문서 유형 판별, documents.type 기록 | CLASSIFIED |
+| 3 | CLASSIFY | 마스킹본으로 문서 유형 판별, documents.type 기록. 재시도까지 스키마 위반이면 review_tasks(사유 CLASSIFY_FAILED)를 만들고 바로 NEEDS_REVIEW | CLASSIFIED (분류 실패 시 NEEDS_REVIEW) |
 | 4 | EXTRACT | 분류된 유형의 스키마로 2회 추출, 회차별 extractions 기록, 필드 신뢰도 산출 | EXTRACTED |
 | 5 | VALIDATE | claim의 모든 문서가 EXTRACTED 이상이 된 뒤 문서별로 실행, 규칙 결과를 validations에 기록 | VALIDATED |
 | 6 | ROUTE | 위반과 신뢰도로 분기, NEEDS_REVIEW면 review_tasks 생성 | AUTO_APPROVED 또는 NEEDS_REVIEW |
 
 - 한 번의 업로드 요청이 claim 하나이며 문서 세트는 업로드 시점에 고정됩니다. 보완 서류 추가(WAITING)는 W6에서 다룹니다.
-- 각 단계는 결과를 DB에 기록한 뒤 다음 단계 잡을 등록합니다. EXTRACT를 끝낸 문서는 상태를 커밋한 뒤 claim의 모든 문서가 EXTRACTED 이상인지 확인하고, 그렇다면 claim 전체의 VALIDATE 잡을 등록합니다. 커밋 후 확인하므로 마지막에 끝난 문서가 반드시 등록하며, 중복 등록은 잡 ID와 단계 행이 막습니다.
-- 마스킹(모의): 합성 서류는 이미 가짜 값이므로 원본 바이트를 마스킹본 키로 복사만 합니다. 실제 마스킹은 실모델 연동 이후에 구현합니다.
+- 각 단계는 결과를 DB에 기록한 뒤 다음 단계 잡을 등록합니다. EXTRACT를 끝낸 문서와 분류 실패로 NEEDS_REVIEW가 된 문서는 상태를 커밋한 뒤 claim에 EXTRACTED 전 상태(UPLOADED, MASKED, CLASSIFIED) 문서가 남았는지 확인하고, 없으면 유형이 정해진 문서 전체의 VALIDATE 잡을 등록합니다. 커밋 후 확인하므로 마지막에 끝난 문서가 반드시 등록하며, 중복 등록은 잡 ID와 단계 행이 막습니다.
+- 분류 실패: 분류 출력이 재시도까지 스키마 위반이어도 단계는 SUCCEEDED로 끝내고 결과에 실패를 남깁니다(`{ ok: false, issues }`). 문서는 유형 없이 NEEDS_REVIEW가 되고 EXTRACT, VALIDATE, ROUTE를 건너뜁니다. 같은 claim의 나머지 문서는 계속 진행하며, 규칙은 유형이 정해진 문서만으로 판정합니다(빠진 유형은 W4의 R-02가 잡음). 실패 결과도 단계 결과이므로 같은 키로 다시 올리면 재사용됩니다.
+- 마스킹: 합성 데이터만 쓰는 동안은 원본 바이트를 마스킹본 키로 복사합니다(mode COPY). 실제 마스킹을 구현하기 전에는 실제 개인정보가 담긴 서류를 넣지 않습니다.
 - 청구 단위 상태 enum이 없으므로 문서 중 하나라도 NEEDS_REVIEW면 그 세트를 NEEDS_REVIEW로 집계합니다.
-- 한계: claim의 문서 하나가 EXTRACTED 전에 최종 실패(큐 재시도 소진)하면 그 claim은 VALIDATE로 넘어가지 않습니다. 실패 문서의 검수 큐 이관은 W6에서 다룹니다.
+- 한계: 스키마 위반이 아닌 오류(API 장애, 월 비용 상한 차단, 픽스처에 없는 파일 등)로 문서가 EXTRACTED 전에 최종 실패(큐 재시도 소진 또는 재시도 불가 오류)하면 그 claim은 VALIDATE로 넘어가지 않습니다. 이런 실패 문서의 검수 큐 이관은 W6에서 다룹니다.
 
 ### 7.2 단계 실행과 멱등성
 
-단계 행은 내용 단계(MASK, CLASSIFY, EXTRACT)는 `(content_hash = file_hash, step)`으로, 문서 단계(VALIDATE, ROUTE)는 `(document_id, step)`으로 찾습니다. 재시도와 재처리는 새 행을 넣지 않고 같은 행을 갱신합니다.
+단계 행은 내용 단계(MASK, CLASSIFY, EXTRACT)는 `(content_hash, step)`으로, 문서 단계(VALIDATE, ROUTE)는 `(document_id, step)`으로 찾습니다. 재시도와 재처리는 새 행을 넣지 않고 같은 행을 갱신합니다.
+
+| 단계 | content_hash |
+| --- | --- |
+| MASK | file_hash |
+| CLASSIFY, EXTRACT | sha256(`{file_hash}:{model}:{prompt_version}`)의 16진 문자열. prompt_version은 단계별 프롬프트 버전(분류는 classify, 추출은 extract 버전) |
+| VALIDATE, ROUTE | 비움 |
+
+- 모델이나 프롬프트 버전이 바뀌면 키가 바뀌므로 이전 결과를 재사용하지 않고 다시 호출합니다. 모의 제공자 결과가 실모델 결과로 재사용되지 않는 것도 이 때문입니다.
+- 이미지 축소 기준, effort, max_tokens처럼 출력에 영향을 주는 요청 설정을 바꾸면 해당 프롬프트 버전을 올립니다. 키는 모델과 프롬프트 버전만 보기 때문입니다.
+- 감사 로그의 input_hash는 키가 아니라 계속 file_hash를 남깁니다.
 
 | 기존 행 | 동작 |
 | --- | --- |
@@ -224,7 +240,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 ### 7.3 모의 LLM 제공자
 
-`MOCK_LLM=true`일 때 쓰는 제공자로, 실모델과 같은 인터페이스(분류, 추출)를 가집니다. 이미지를 읽지 않고 파일 해시로 정답 라벨을 찾는 픽스처 인덱스(`MOCK_FIXTURES_PATH`)를 씁니다. 인덱스에 없는 파일은 분류 단계에서 실패합니다. model은 `mock`, prompt_version은 `mock-v1`입니다.
+`MOCK_LLM=true`일 때 쓰는 제공자로, 실모델과 같은 인터페이스(분류, 추출)를 가집니다. 이미지를 읽지 않고 파일 해시로 정답 라벨을 찾는 픽스처 인덱스(`MOCK_FIXTURES_PATH`)를 씁니다. 인덱스에 없는 파일은 분류 단계에서 실패합니다(스키마 위반이 아닌 오류라 7.1 분류 실패 분기가 아니라 큐 재시도 대상). model은 `mock`, prompt_version은 분류와 추출 모두 `mock-v1`입니다.
 
 - 기본 동작: 분류는 정답 문서 유형, 추출은 정답 라벨을 그대로 돌려줍니다.
 - 출력 검증: 모든 출력은 @proofgate/schema Zod 스키마로 검증합니다. 형식 위반이면 오류 내용을 붙여 1회 재시도하고, 재시도도 실패하면 그 회차는 스키마 위반(SCHEMA_INVALID)으로 기록하고 모든 필드를 `null`로 봅니다.
@@ -240,7 +256,27 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 | 회차 불일치 | MOCK_ERROR_RATE_RUN_MISMATCH | 회차 2에서만 필드 하나를 바꿈 |
 | 오분류 | MOCK_ERROR_RATE_MISCLASSIFY | 분류가 다른 유형을 돌려줌. 그 유형으로 추출하면 모든 필드를 null로 돌려줌 |
 
-### 7.4 검증, 신뢰도, 분기
+### 7.4 Claude 제공자
+
+`MOCK_LLM=false`일 때만 쓰는 제공자로, 모의 제공자와 같은 인터페이스(분류, 추출)를 Anthropic SDK로 구현합니다. `MOCK_LLM=false`면 `ANTHROPIC_API_KEY`가 필수입니다.
+
+| 항목 | 규칙 |
+| --- | --- |
+| 모델 | 소형은 `LLM_MODEL_SMALL`, 대형은 `LLM_MODEL_LARGE`. 값이 없으면 설정 파일(`apps/api/config/llm.json`)의 기본값. 분류와 추출은 소형 모델만 쓰고, 대형 모델은 호출 경로만 두고 이번 주차에는 쓰지 않음 |
+| 단가 | 설정 파일에 모델별 입력, 출력 단가(USD / 100만 토큰)와 장문맥 구간, 확인 출처와 날짜를 둠. 선택한 모델의 단가가 없으면 기동 실패 |
+| 입력 | 마스킹본을 PNG로 변환하고 긴 변을 `LLM_IMAGE_MAX_EDGE`(기본 1500px) 이하로 비율 유지 축소, 작은 이미지는 키우지 않음. PDF는 이번 주차에 다루지 않으며 분류 실패로 처리 |
+| 출력 | 구조화 출력(`output_config.format` json_schema). 스키마는 @proofgate/schema Zod에서 만들되, JSON 스키마로 옮겨지지 않는 제약(마스킹 계좌번호 `*` 포함, 앞뒤 공백 제거 등)이 있으므로 받은 뒤 반드시 Zod로 다시 검증 |
+| 프롬프트 | `apps/api/src/llm/prompts`에 단계별 파일로 두고 버전 문자열(`classify-v1`, `extract-v1`)을 붙임. 읽을 수 없거나 서류에 없는 값은 추측하지 말고 null로 답하라는 지침 포함 |
+| 형식 위반 | 7.3과 같은 규칙으로 Zod 오류 요약을 붙여 1회 재시도. refusal, max_tokens 중단, JSON 파싱 실패도 형식 위반으로 봄 |
+| API 오류 | 429, 5xx, 연결 오류만 지수 백오프 재시도(1초 시작, 2배씩, 최대 30초, retry-after 헤더가 있으면 그 값 우선). 횟수는 `LLM_API_MAX_RETRIES`(기본 3). 그 밖의 4xx는 재시도하지 않음. SDK 내부 재시도는 꺼서 시도마다 llm_calls에 남김 |
+| 호출 기록 | 시도마다 llm_calls 1행(5절) |
+| 월 비용 상한 | `LLM_MONTHLY_BUDGET_USD`(기본 5). 호출 전에 이번 달 누적 비용과 이번 호출의 최대 추정 비용(이미지 시각 토큰과 프롬프트 토큰의 입력 비용, max_tokens 전부의 출력 비용) 합이 상한을 넘으면 호출하지 않고 `BudgetExceededError`를 냄. 파이프라인은 재시도 불가 오류로 단계를 실패시킴 |
+| 평가 1회 상한 | 평가 스크립트는 `EVAL_RUN_BUDGET_USD`(기본 0.3)를 따로 둠. 실행 전 최대 추정 비용을 보여 주고 상한이나 월 잔액을 넘으면 실행하지 않으며, 실행 중 누적 실비가 상한에 닿으면 멈춤 |
+
+- 모델 ID와 단가는 코드에 쓰지 않습니다. 모델을 바꾸면 키가 바뀌어(7.2) 다시 호출합니다.
+- 동시 실행 워커가 같은 시점에 상한을 확인하므로 상한은 최대 (워커 동시성 x 호출 1건 최대 추정 비용)만큼 넘을 수 있습니다.
+
+### 7.5 검증, 신뢰도, 분기
 
 - 검증: R-01만 실행합니다. 세부내역서 항목 합계와 청구서 청구 금액을 비교하고 결과를 분류 결과가 청구서 또는 세부내역서인 문서에 기록합니다. 두 문서 중 하나가 없거나 값이 null이면 판정 불가로 보고 passed=true, detail.applicable=false로 기록합니다. 규칙에 쓰는 값은 1회차 추출값이고, 1회차가 스키마 위반이면 2회차 값입니다.
 - 필드 신뢰도: 두 회차 값이 같고 null이 아니면 1.0, 값이 다르면 0.5, 어느 회차든 null이면 0입니다. 배열 필드(items)는 전체를 깊게 비교합니다.
@@ -250,27 +286,29 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 | 조건 | 사유 코드 | 결과 |
 | --- | --- | --- |
+| 분류가 재시도까지 스키마 위반 (CLASSIFY 단계에서 바로 분기) | CLASSIFY_FAILED | NEEDS_REVIEW |
 | 규칙 위반 있음 | 규칙 ID (예: R-01) | NEEDS_REVIEW |
 | 추출 회차가 스키마 위반 | SCHEMA_INVALID | NEEDS_REVIEW |
 | null 필드 있음 | NULL_FIELD | NEEDS_REVIEW |
 | 문서 신뢰도 < 임계값 | LOW_CONFIDENCE | NEEDS_REVIEW |
 | 해당 없음 | 없음 | AUTO_APPROVED |
 
-### 7.5 임시 구현과 교체 주차
+### 7.6 임시 구현과 교체 주차
 
 | 대상 | 현재 구현 | 교체 내용 | 주차 | 위치 |
 | --- | --- | --- | --- | --- |
-| 마스킹 | 원본 복사 | 민감 필드 마스킹 | W3 이후 | apps/api/src/pipeline/pipeline.service.ts |
-| LLM 제공자 | 모의 제공자 | Claude API 제공자 | W3 | apps/api/src/llm |
+| 마스킹 | 원본 복사 | 민감 필드 마스킹 | 실제 개인정보 서류 투입 전 | apps/api/src/pipeline/pipeline.service.ts |
+| 불일치 필드 판정 | 없음 (대형 모델 호출 경로만 있음) | 두 회차가 어긋난 필드를 대형 모델이 판정 | W5 | apps/api/src/llm |
+| 입력 형식 | PNG만 (PDF는 분류 실패) | PDF 입력 | 미정 | apps/api/src/llm |
 | 규칙 | R-01만 실행 | R-02~R-07 추가, 청구 세트 단위 판정 | W4 | apps/api/src/rules |
 | 필드 신뢰도 | 회차 일치와 null만 사용 | 규칙 통과 여부, 모델 자기평가 조합 | W5 | apps/api/src/confidence |
 | 핵심 필드 | 유형별 전 필드 | 평가 결과로 선정 | W5 | apps/api/src/confidence |
-| 분기 | 7.4 표 | 자동 승인 한도(R-05), 튜닝된 임계값 | W4, W5 | apps/api/src/routing |
+| 분기 | 7.5 표 | 자동 승인 한도(R-05), 튜닝된 임계값 | W4, W5 | apps/api/src/routing |
 | 검수 우선순위 | 0 고정 | 심각도, 금액, 대기 시간 가중 합산 | W6 | apps/api/src/pipeline/pipeline.service.ts |
 
-### 7.6 통합 확인
+### 7.7 통합 확인
 
-`pnpm --filter api flow:check`가 렌더한 PNG를 POST /documents로 올려 분기까지 완주시키고 세트별 최종 상태를 기대 분기와 비교합니다. 로컬 인프라가 필요하므로 `pnpm run check`와 CI에는 넣지 않습니다. 시나리오마다 파이프라인 테이블과 큐를 비우는데, 내용 단계 결과가 file_hash로 재사용되어 오류 주입 설정을 바꿔도 이전 결과가 나오기 때문입니다.
+`pnpm --filter api flow:check`가 렌더한 PNG를 POST /documents로 올려 분기까지 완주시키고 세트별 최종 상태를 기대 분기와 비교합니다. 로컬 인프라가 필요하므로 `pnpm run check`와 CI에는 넣지 않습니다. 시나리오마다 파이프라인 테이블과 큐를 비우는데, 모의 제공자는 오류 주입 설정이 바뀌어도 model과 prompt_version이 같아 내용 단계 결과가 재사용되기 때문입니다.
 
 - 기대 분기: 라벨 기대 분기와 별도로 현재 구현 기준 기대 분기(R-01 위반만 반영, 주입 시나리오는 검출이 보장되는 오류도 반영)를 비교합니다.
 - 중복 확인: 같은 세트를 다시 올려 새 claim과 documents가 생기고, 내용 단계 행이 늘지 않으며, 새 문서의 내용 단계 실행이 0건(모델 호출 없음)이고, 최종 상태가 같은지 확인합니다. 끝난 문서의 MASK 잡을 다시 등록하면 5개 단계가 모두 재사용되고 attempts와 상태가 그대로인지 확인합니다.
