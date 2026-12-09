@@ -1,6 +1,6 @@
 import type { ClaimForm, ItemizedBill } from '@proofgate/schema';
 
-// 실행 중인 검증 규칙 목록, SPEC 7.4
+// 실행 중인 검증 규칙 목록, SPEC 7.5
 export const ACTIVE_RULES = ['R-01'] as const;
 export type ActiveRuleId = (typeof ACTIVE_RULES)[number];
 

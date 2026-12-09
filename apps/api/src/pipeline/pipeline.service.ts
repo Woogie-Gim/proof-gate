@@ -23,6 +23,7 @@ import { decideRoute } from '../routing/decide-route';
 import { checkTotalMatch } from '../rules/r01-total-match';
 import { storageKey } from '../storage/storage-key';
 import { StorageService } from '../storage/storage.service';
+import { contentKey, type StepModel } from './content-key';
 import { StepRunnerService, type StepTarget } from './step-runner.service';
 
 // 단계별 저장 결과 스키마, 재사용 시 이 스키마로 다시 검증
@@ -130,7 +131,7 @@ export class PipelineService {
         }
         return { type: output.value, attempts: output.attempts };
       },
-      this.modelInfo(),
+      this.stepModel('CLASSIFY'),
     );
     await this.advance(doc, 'CLASSIFIED', { type: result.type });
     await this.queue.enqueue(doc.id, 'EXTRACT');
@@ -161,7 +162,7 @@ export class PipelineService {
             fields: run.ok ? run.fields : { schemaInvalid: true, issues: run.issues },
             fieldConfidence: confidence.fieldConfidence,
             model: this.llm.model,
-            promptVersion: this.llm.promptVersion,
+            promptVersion: this.llm.promptVersions.extract,
           };
           await this.prisma.extraction.upsert({
             where: { documentId_runNo: { documentId: doc.id, runNo: index + 1 } },
@@ -171,7 +172,7 @@ export class PipelineService {
         }
         return { type, runs, fields: run1 ?? run2 ?? null, ...confidence, schemaInvalid: runs.some((run) => !run.ok) };
       },
-      this.modelInfo(),
+      this.stepModel('EXTRACT'),
     );
     await this.advance(doc, 'EXTRACTED');
 
@@ -237,8 +238,10 @@ export class PipelineService {
     return { documentId: doc.id, fileHash: doc.fileHash };
   }
 
-  private modelInfo() {
-    return { model: this.llm.model, promptVersion: this.llm.promptVersion };
+  // 모델 단계의 모델과 단계별 프롬프트 버전, 캐시 키와 감사 로그에 사용
+  private stepModel(step: 'CLASSIFY' | 'EXTRACT'): StepModel {
+    const promptVersion = step === 'CLASSIFY' ? this.llm.promptVersions.classify : this.llm.promptVersions.extract;
+    return { model: this.llm.model, promptVersion };
   }
 
   // 모델 입력은 마스킹본만 사용
@@ -247,8 +250,13 @@ export class PipelineService {
     return { fileHash: doc.fileHash, bytes, mimeType: sniffMimeType(bytes) ?? 'application/octet-stream' };
   }
 
+  // 같은 내용의 EXTRACT 행을 현재 제공자의 키로 조회
   private async extractResultOf(fileHash: string): Promise<ExtractResult> {
-    const row = await this.prisma.pipelineStep.findUniqueOrThrow({ where: { contentHash_step: { contentHash: fileHash, step: 'EXTRACT' } } });
+    const contentHash = contentKey('EXTRACT', fileHash, this.stepModel('EXTRACT'));
+    if (contentHash === null) {
+      throw new Error('EXTRACT 키 계산 실패');
+    }
+    const row = await this.prisma.pipelineStep.findUniqueOrThrow({ where: { contentHash_step: { contentHash, step: 'EXTRACT' } } });
     if (row.status !== 'SUCCEEDED') {
       throw new Error(`EXTRACT 미완료: ${fileHash}`);
     }

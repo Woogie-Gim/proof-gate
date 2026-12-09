@@ -4,16 +4,14 @@ import { AuditService } from '../audit/audit.service';
 import { Prisma } from '../generated/prisma/client';
 import type { PipelineStepName } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
-import { CONTENT_STEPS, decideStep } from './step-policy';
+import { contentKey, type StepModel } from './content-key';
+import { decideStep } from './step-policy';
+
+export type { StepModel } from './content-key';
 
 export interface StepTarget {
   documentId: string;
   fileHash: string;
-}
-
-export interface StepModel {
-  model: string;
-  promptVersion: string;
 }
 
 export interface StepOutcome<T> {
@@ -42,9 +40,9 @@ export class StepRunnerService {
     execute: () => Promise<z.output<S>>,
     model?: StepModel,
   ): Promise<StepOutcome<z.output<S>>> {
-    const isContent = CONTENT_STEPS.has(step);
-    const where: Prisma.PipelineStepWhereUniqueInput = isContent
-      ? { contentHash_step: { contentHash: target.fileHash, step } }
+    const contentHash = contentKey(step, target.fileHash, model);
+    const where: Prisma.PipelineStepWhereUniqueInput = contentHash !== null
+      ? { contentHash_step: { contentHash, step } }
       : { documentId_step: { documentId: target.documentId, step } };
     const auditBase = { documentId: target.documentId, inputHash: target.fileHash, ...model };
 
@@ -63,7 +61,7 @@ export class StepRunnerService {
 
       const claimed = existing !== null && decision === 'retry'
         ? await this.claimForRetry(existing.id, existing.status, existing.startedAt)
-        : await this.claimByInsert(target, step, isContent);
+        : await this.claimByInsert(target, step, contentHash);
       if (claimed === null) {
         continue;
       }
@@ -82,10 +80,10 @@ export class StepRunnerService {
   }
 
   // 동시 insert로 유니크 위반이 나면 null을 돌려 다시 읽게 함
-  private async claimByInsert(target: StepTarget, step: PipelineStepName, isContent: boolean) {
+  private async claimByInsert(target: StepTarget, step: PipelineStepName, contentHash: string | null) {
     try {
       return await this.prisma.pipelineStep.create({
-        data: { documentId: target.documentId, step, contentHash: isContent ? target.fileHash : null },
+        data: { documentId: target.documentId, step, contentHash },
       });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {

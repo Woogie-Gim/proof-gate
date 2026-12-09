@@ -1,4 +1,4 @@
-// 규칙 위반, 스키마 위반, null, 신뢰도 임계값 기준 분기, SPEC 7.4
+// 규칙 위반, 스키마 위반, null, 신뢰도 임계값 기준 분기, SPEC 7.5
 
 export type Route = 'AUTO_APPROVED' | 'NEEDS_REVIEW';
 export type RouteReason = string;

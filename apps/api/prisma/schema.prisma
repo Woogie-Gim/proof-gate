@@ -127,7 +127,7 @@ model Document {
 }
 
 // 단계 실행 기록이자 멱등 키
-// MASK, CLASSIFY, EXTRACT는 contentHash에 fileHash를 넣어 같은 내용의 결과를 재사용
+// MASK는 fileHash, CLASSIFY와 EXTRACT는 sha256(fileHash:model:promptVersion)을 contentHash에 넣어 같은 내용의 결과를 재사용
 // VALIDATE, ROUTE, POST는 contentHash를 비워 문서 단위로만 멱등 처리
 model PipelineStep {
   id          String           @id @default(uuid(7)) @db.Uuid

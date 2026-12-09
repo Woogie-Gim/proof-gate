@@ -13,10 +13,16 @@ export interface CallContext {
   feedback?: string;
 }
 
+// 단계별 프롬프트 버전, 캐시 키와 감사 로그에 사용
+export interface PromptVersions {
+  classify: string;
+  extract: string;
+}
+
 // 출력은 검증 전 원시값, 사용 전 반드시 Zod 스키마로 검증
 export interface LlmProvider {
   readonly model: string;
-  readonly promptVersion: string;
+  readonly promptVersions: PromptVersions;
   classify(input: LlmInput, context: CallContext): Promise<unknown>;
   extract(input: LlmInput, type: DocumentType, runNo: number, context: CallContext): Promise<unknown>;
 }

@@ -11,6 +11,8 @@ import { z } from 'zod';
 import { PrismaClient } from '../src/generated/prisma/client';
 import { ERROR_KINDS, type ErrorKind, type InjectionConfig, NO_INJECTION, planInjections } from '../src/llm/error-injection';
 import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
+import { MockLlmProvider } from '../src/llm/mock-llm.provider';
+import { contentKey } from '../src/pipeline/content-key';
 import { PipelineQueueService } from '../src/queue/pipeline-queue.service';
 import { PIPELINE_QUEUE } from '../src/queue/queue.constants';
 import { sha256Hex } from '../src/storage/storage-key';
@@ -288,8 +290,19 @@ function reportInjection(injection: InjectionConfig, outcomes: SetOutcome[]): vo
   console.log(`참고  두 회차가 같은 값 변경만 주입되어 자동 승인된 문서 ${escaped.length}건: ${escaped.map((doc) => doc.docId).join(', ') || '-'}`);
 }
 
+// 모의 제공자의 모델과 프롬프트 버전으로 계산한 내용 단계 키 (SPEC 7.2)
+const mockProvider = new MockLlmProvider({}, NO_INJECTION);
+function contentKeysOf(fileHash: string): string[] {
+  const keys = [
+    contentKey('MASK', fileHash),
+    contentKey('CLASSIFY', fileHash, { model: mockProvider.model, promptVersion: mockProvider.promptVersions.classify }),
+    contentKey('EXTRACT', fileHash, { model: mockProvider.model, promptVersion: mockProvider.promptVersions.extract }),
+  ];
+  return keys.filter((key): key is string => key !== null);
+}
+
 async function contentRowCount(fileHashes: string[]): Promise<number> {
-  return prisma.pipelineStep.count({ where: { contentHash: { in: fileHashes }, step: { in: [...CONTENT_STEPS] } } });
+  return prisma.pipelineStep.count({ where: { contentHash: { in: fileHashes.flatMap(contentKeysOf) }, step: { in: [...CONTENT_STEPS] } } });
 }
 
 // 같은 파일 재업로드와 끝난 문서 재등록이 결과를 재사용하고 다시 실행하지 않는지 확인
@@ -321,7 +334,7 @@ async function duplicateChecks(original: SetOutcome | undefined): Promise<void> 
   const target = original.documents[0];
   const doc = await prisma.document.findFirstOrThrow({ where: { claimId: original.claimId, fileHash: target?.fileHash ?? '' } });
   const attemptsOf = async () =>
-    (await prisma.pipelineStep.findMany({ where: { OR: [{ documentId: doc.id }, { contentHash: doc.fileHash }] }, select: { attempts: true } }))
+    (await prisma.pipelineStep.findMany({ where: { OR: [{ documentId: doc.id }, { contentHash: { in: contentKeysOf(doc.fileHash) } }] }, select: { attempts: true } }))
       .reduce((sum, row) => sum + row.attempts, 0);
   const attemptsBefore = await attemptsOf();
   const reusedBefore = await prisma.auditLog.count({ where: { documentId: doc.id, action: 'STEP_REUSED' } });

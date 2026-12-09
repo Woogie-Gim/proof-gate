@@ -6,7 +6,7 @@ import type { MockFixture, MockFixtureIndex } from './mock-fixtures';
 // MOCK_LLM=true 제공자, 파일 해시로 정답 라벨을 찾아 돌려주고 설정 비율만큼 오류 주입
 export class MockLlmProvider implements LlmProvider {
   readonly model = 'mock';
-  readonly promptVersion = 'mock-v1';
+  readonly promptVersions = { classify: 'mock-v1', extract: 'mock-v1' };
   // 재업로드 시 모델 호출이 없었는지 확인하기 위한 누적 호출 수
   callCount = 0;
 

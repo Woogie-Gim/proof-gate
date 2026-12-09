@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { documentSchemas, type DocumentType, type ExtractedDocument } from '@proofgate/schema';
 
-// 2회 추출 일치와 null 기준 필드 신뢰도, SPEC 7.4
+// 2회 추출 일치와 null 기준 필드 신뢰도, SPEC 7.5
 
 export const FIELD_CONFIDENCE = { AGREE: 1, DISAGREE: 0.5, NULL: 0 } as const;
 
