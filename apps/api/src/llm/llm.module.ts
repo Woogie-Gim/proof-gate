@@ -1,7 +1,10 @@
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Env } from '../config/env';
+import { PrismaService } from '../prisma/prisma.service';
+import { createClaudeProvider } from './claude-provider.factory';
 import type { InjectionConfig } from './error-injection';
+import { PrismaLlmCallStore } from './llm-call-ledger';
 import { LLM_PROVIDER, type LlmProvider } from './llm.types';
 import { loadMockFixtures } from './mock-fixtures';
 import { MockLlmProvider } from './mock-llm.provider';
@@ -20,16 +23,27 @@ export function injectionConfigFromEnv(config: ConfigService<Env, true>): Inject
   };
 }
 
-// MOCK_LLM 값으로 제공자 선택, 실모델 제공자가 없으면 기동 시점에 실패
-function createProvider(config: ConfigService<Env, true>): LlmProvider {
+// MOCK_LLM 값으로 제공자 선택, false일 때만 Claude 제공자
+function createProvider(config: ConfigService<Env, true>, prisma: PrismaService): LlmProvider {
   if (!config.get('MOCK_LLM', { infer: true })) {
-    throw new Error('실모델 제공자 미구현, MOCK_LLM=true로 실행');
+    return createClaudeProvider(
+      {
+        ANTHROPIC_API_KEY: config.get('ANTHROPIC_API_KEY', { infer: true }),
+        LLM_CONFIG_PATH: config.get('LLM_CONFIG_PATH', { infer: true }),
+        LLM_MODEL_SMALL: config.get('LLM_MODEL_SMALL', { infer: true }),
+        LLM_MODEL_LARGE: config.get('LLM_MODEL_LARGE', { infer: true }),
+        LLM_IMAGE_MAX_EDGE: config.get('LLM_IMAGE_MAX_EDGE', { infer: true }),
+        LLM_MONTHLY_BUDGET_USD: config.get('LLM_MONTHLY_BUDGET_USD', { infer: true }),
+        LLM_API_MAX_RETRIES: config.get('LLM_API_MAX_RETRIES', { infer: true }),
+      },
+      new PrismaLlmCallStore(prisma),
+    );
   }
   return new MockLlmProvider(loadMockFixtures(config.get('MOCK_FIXTURES_PATH', { infer: true })), injectionConfigFromEnv(config));
 }
 
 @Module({
-  providers: [{ provide: LLM_PROVIDER, useFactory: createProvider, inject: [ConfigService] }],
+  providers: [{ provide: LLM_PROVIDER, useFactory: createProvider, inject: [ConfigService, PrismaService] }],
   exports: [LLM_PROVIDER],
 })
 export class LlmModule {}

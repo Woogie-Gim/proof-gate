@@ -8,6 +8,7 @@ import {
   extractedDocumentSchema,
   type ItemizedBill,
 } from '@proofgate/schema';
+import { UnrecoverableError } from 'bullmq';
 import { z } from 'zod';
 import { AuditService } from '../audit/audit.service';
 import type { Env } from '../config/env';
@@ -15,6 +16,8 @@ import { computeConfidence } from '../confidence/field-confidence';
 import { sniffMimeType } from '../documents/mime';
 import type { Document } from '../generated/prisma/client';
 import type { DocumentStatus, PipelineStepName } from '../generated/prisma/enums';
+import { BudgetExceededError } from '../llm/budget-guard';
+import { UnsupportedInputError } from '../llm/image-input';
 import { callValidated } from '../llm/llm-call';
 import { LLM_PROVIDER, type LlmInput, type LlmProvider } from '../llm/llm.types';
 import { PrismaService } from '../prisma/prisma.service';
@@ -76,6 +79,11 @@ type ExtractResult = z.infer<typeof extractResultSchema>;
 // 분기 전 상태 순서, advance는 이 순서에서 앞 상태일 때만 갱신
 const PROGRESS: readonly DocumentStatus[] = ['UPLOADED', 'MASKED', 'CLASSIFIED', 'EXTRACTED', 'VALIDATED'];
 
+// 비용 상한 차단은 다시 시도해도 같으므로 BullMQ 재시도 없이 실패
+function unrecoverableIfBudget(error: unknown): unknown {
+  return error instanceof BudgetExceededError ? new UnrecoverableError(error.message) : error;
+}
+
 const thresholdSettingSchema = z.number().min(0).max(1);
 export const CONFIDENCE_THRESHOLD_KEY = 'confidence_threshold';
 
@@ -130,8 +138,16 @@ export class PipelineService {
       classifyResultSchema,
       async () => {
         const input = await this.llmInput(doc);
-        const output = await callValidated((context) => this.llm.classify(input, context), documentTypeSchema);
-        return output.ok ? { ok: true as const, type: output.value, attempts: output.attempts } : output;
+        try {
+          const output = await callValidated((context) => this.llm.classify(input, { ...context, documentId: doc.id }), documentTypeSchema);
+          return output.ok ? { ok: true as const, type: output.value, attempts: output.attempts } : output;
+        } catch (error) {
+          // PDF처럼 모델에 보낼 수 없는 입력은 분류 실패로 검수 큐에 보냄
+          if (error instanceof UnsupportedInputError) {
+            return { ok: false as const, issues: error.message, attempts: 0 };
+          }
+          throw unrecoverableIfBudget(error);
+        }
       },
       this.stepModel('CLASSIFY'),
     );
@@ -160,7 +176,12 @@ export class PipelineService {
         const input = await this.llmInput(doc);
         const runs: ExtractRun[] = [];
         for (const runNo of [1, 2]) {
-          const output = await callValidated((context) => this.llm.extract(input, type, runNo, context), documentSchemas[type]);
+          const output = await callValidated(
+            (context) => this.llm.extract(input, type, runNo, { ...context, documentId: doc.id }),
+            documentSchemas[type],
+          ).catch((error: unknown) => {
+            throw unrecoverableIfBudget(error);
+          });
           runs.push(output.ok ? { ok: true, fields: output.value, attempts: output.attempts } : { ok: false, issues: output.issues, attempts: output.attempts });
         }
         const [run1, run2] = runs.map((run) => (run.ok ? run.fields : null));
