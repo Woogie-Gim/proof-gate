@@ -1,0 +1,27 @@
+{
+  "models": {
+    "small": "claude-haiku-5-5",
+    "large": "claude-opus-5-5"
+  },
+  "pricing": {
+    "claude-haiku-5-5": {
+      "inputPerMTok": 0.1,
+      "outputPerMTok": 0.5,
+      "longContext": { "thresholdTokens": 100000, "inputPerMTok": 0.5, "outputPerMTok": 2.5 }
+    },
+    "claude-sonnet-5-5": {
+      "inputPerMTok": 2,
+      "outputPerMTok": 10
+    },
+    "claude-opus-5-5": {
+      "inputPerMTok": 4,
+      "outputPerMTok": 20
+    }
+  },
+  "requests": {
+    "classify": { "maxTokens": 2048, "effort": "low" },
+    "extract": { "maxTokens": 4096, "effort": "low" }
+  },
+  "pricingSource": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "pricingCheckedAt": "2026-12-09"
+}

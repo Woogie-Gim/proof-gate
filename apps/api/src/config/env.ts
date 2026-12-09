@@ -20,6 +20,18 @@ export const envSchema = z.object({
   // 모의 응답 기본값 true, 실모델은 명시적으로 false 지정
   MOCK_LLM: z.stringbool().default(true),
   ANTHROPIC_API_KEY: z.string().optional(),
+  // 모델 ID와 단가 설정 파일(apps/api 기준), 모델 ID 환경변수가 비어 있으면 파일 기본값
+  LLM_CONFIG_PATH: z.string().min(1).default('config/llm.json'),
+  LLM_MODEL_SMALL: z.string().optional().transform((value) => value || undefined),
+  LLM_MODEL_LARGE: z.string().optional().transform((value) => value || undefined),
+  // 모델 입력 이미지 긴 변 상한(px), 바꾸면 프롬프트 버전을 올림 (SPEC 7.2)
+  LLM_IMAGE_MAX_EDGE: z.coerce.number().int().min(200).max(2576).default(1500),
+  // 월 비용 상한(USD, UTC 월 기준), 호출 전 확인
+  LLM_MONTHLY_BUDGET_USD: z.coerce.number().nonnegative().default(5),
+  // 429, 5xx, 연결 오류 백오프 재시도 횟수
+  LLM_API_MAX_RETRIES: z.coerce.number().int().min(0).max(8).default(3),
+  // 수동 평가 1회 비용 상한(USD)
+  EVAL_RUN_BUDGET_USD: z.coerce.number().nonnegative().default(0.3),
   // 모의 제공자가 파일 해시로 정답 라벨을 찾는 픽스처 인덱스 JSON 경로
   // 빈 문자열은 미설정으로 취급
   MOCK_FIXTURES_PATH: z.string().optional().transform((value) => value || undefined),
