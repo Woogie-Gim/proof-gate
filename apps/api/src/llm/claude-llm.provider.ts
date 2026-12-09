@@ -103,17 +103,7 @@ export class ClaudeLlmProvider implements LlmProvider {
 
   // 분류 응답 { type }에서 유형 값만 돌려줌, 형식이 틀리면 그대로 돌려 Zod 검증에서 걸리게 함
   async classify(input: LlmInput, context: CallContext & CallTarget): Promise<unknown> {
-    const output = await this.callStructured({
-      tier: 'small',
-      step: 'CLASSIFY',
-      promptVersion: CLASSIFY_PROMPT_V1.version,
-      system: CLASSIFY_PROMPT_V1.system,
-      instruction: CLASSIFY_PROMPT_V1.instruction,
-      request: this.options.config.requests.classify,
-      schema: classifyOutputSchema,
-      input,
-      context,
-    });
+    const output = await this.callStructured(this.smallRequest('CLASSIFY', input, context));
     if (output instanceof ModelOutputFailure) {
       return output;
     }
@@ -123,9 +113,36 @@ export class ClaudeLlmProvider implements LlmProvider {
 
   // 회차 번호는 요청에 쓰지 않음, 같은 입력을 독립 호출해 회차 간 일치로 신뢰도 산출
   extract(input: LlmInput, type: DocumentType, _runNo: number, context: CallContext & CallTarget): Promise<unknown> {
-    return this.callStructured({
+    return this.callStructured(this.smallRequest('EXTRACT', input, context, type));
+  }
+
+  // 호출하지 않고 첫 시도 1회의 최대 추정 비용만 계산, 평가 스크립트의 실행 전 예상 비용 표시에 사용
+  async estimateMaxCostUsd(input: LlmInput, step: LlmStep, type?: DocumentType): Promise<number> {
+    const prepared = await this.prepare(this.smallRequest(step, input, { attempt: 1, documentId: null }, type));
+    return prepared.estimate;
+  }
+
+  // 소형 모델 분류, 추출 요청 구성
+  private smallRequest(step: LlmStep, input: LlmInput, context: CallContext & CallTarget, type?: DocumentType): StructuredRequest {
+    if (step === 'CLASSIFY') {
+      return {
+        tier: 'small',
+        step,
+        promptVersion: CLASSIFY_PROMPT_V1.version,
+        system: CLASSIFY_PROMPT_V1.system,
+        instruction: CLASSIFY_PROMPT_V1.instruction,
+        request: this.options.config.requests.classify,
+        schema: classifyOutputSchema,
+        input,
+        context,
+      };
+    }
+    if (type === undefined) {
+      throw new Error('추출 요청에 문서 유형 필요');
+    }
+    return {
       tier: 'small',
-      step: 'EXTRACT',
+      step,
       promptVersion: EXTRACT_PROMPT_V1.version,
       system: EXTRACT_PROMPT_V1.system,
       instruction: EXTRACT_PROMPT_V1.instruction(type),
@@ -133,11 +150,38 @@ export class ClaudeLlmProvider implements LlmProvider {
       schema: documentSchemas[type],
       input,
       context,
-    });
+    };
   }
 
   // 구조화 출력 호출 1회(형식 시도 1회), API 오류는 백오프 재시도. 대형 모델 경로도 이 메서드로 호출
   async callStructured(request: StructuredRequest): Promise<unknown> {
+    const { model, params, estimate } = await this.prepare(request);
+    const base = { documentId: request.context.documentId, step: request.step, model: model.id, promptVersion: request.promptVersion };
+
+    for (let retry = 0; ; retry++) {
+      await this.assertBudgets(estimate);
+      const started = performance.now();
+      try {
+        const message = await this.options.client.create(params);
+        const latencyMs = Math.round(performance.now() - started);
+        const usage = { inputTokens: message.usage.input_tokens, outputTokens: message.usage.output_tokens };
+        const output = interpretMessage(message);
+        const success = !(output instanceof ModelOutputFailure) && request.schema.safeParse(output).success;
+        await this.options.store.record({ ...base, ...usage, costUsd: costUsd(model.pricing, usage), latencyMs, success });
+        return output;
+      } catch (error) {
+        const latencyMs = Math.round(performance.now() - started);
+        await this.options.store.record({ ...base, inputTokens: 0, outputTokens: 0, costUsd: 0, latencyMs, success: false });
+        if (!isRetryableApiError(error) || retry >= this.options.maxApiRetries) {
+          throw error;
+        }
+        await this.sleep(backoffMs(retry, error));
+      }
+    }
+  }
+
+  // 이미지 축소, 구조화 출력 스키마, 요청 본문과 최대 추정 비용 구성
+  private async prepare(request: StructuredRequest) {
     const model = this.options.config.models[request.tier];
     const image = await prepareImage(request.input.bytes, request.input.mimeType, this.options.imageMaxEdge);
     const jsonSchema = outputJsonSchema(request.schema);
@@ -165,28 +209,7 @@ export class ClaudeLlmProvider implements LlmProvider {
       promptTokens: textTokenUpperBound(request.system + text + JSON.stringify(jsonSchema)),
       maxTokens: request.request.maxTokens,
     });
-    const base = { documentId: request.context.documentId, step: request.step, model: model.id, promptVersion: request.promptVersion };
-
-    for (let retry = 0; ; retry++) {
-      await this.assertBudgets(estimate);
-      const started = performance.now();
-      try {
-        const message = await this.options.client.create(params);
-        const latencyMs = Math.round(performance.now() - started);
-        const usage = { inputTokens: message.usage.input_tokens, outputTokens: message.usage.output_tokens };
-        const output = interpretMessage(message);
-        const success = !(output instanceof ModelOutputFailure) && request.schema.safeParse(output).success;
-        await this.options.store.record({ ...base, ...usage, costUsd: costUsd(model.pricing, usage), latencyMs, success });
-        return output;
-      } catch (error) {
-        const latencyMs = Math.round(performance.now() - started);
-        await this.options.store.record({ ...base, inputTokens: 0, outputTokens: 0, costUsd: 0, latencyMs, success: false });
-        if (!isRetryableApiError(error) || retry >= this.options.maxApiRetries) {
-          throw error;
-        }
-        await this.sleep(backoffMs(retry, error));
-      }
-    }
+    return { model, params, estimate };
   }
 
   private async assertBudgets(estimateUsd: number): Promise<void> {

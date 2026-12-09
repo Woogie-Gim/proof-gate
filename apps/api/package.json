@@ -15,7 +15,8 @@
     "db:migrate": "prisma migrate dev",
     "db:check": "tsx scripts/db-check.ts",
     "s3:check": "tsx scripts/s3-check.ts",
-    "flow:check": "nest build && tsx scripts/flow-check.ts"
+    "flow:check": "nest build && tsx scripts/flow-check.ts",
+    "eval:real": "tsx scripts/eval-real.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
