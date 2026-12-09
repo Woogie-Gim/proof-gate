@@ -243,6 +243,27 @@ model AuditLog {
   @@map("audit_logs")
 }
 
+// 모델 API 호출 시도 1건당 1행, 월 비용 상한은 created_at UTC 월 합계로 확인
+// 평가 스크립트 호출은 문서가 없어 documentId를 비우므로 외래키 없이 인덱스만 둠
+model LlmCall {
+  id            String           @id @default(uuid(7)) @db.Uuid
+  documentId    String?          @map("document_id") @db.Uuid
+  step          PipelineStepName
+  model         String
+  promptVersion String           @map("prompt_version")
+  inputTokens   Int              @map("input_tokens")
+  outputTokens  Int              @map("output_tokens")
+  // USD, 실패한 시도는 응답 토큰이 없으면 0
+  costUsd       Decimal          @map("cost_usd") @db.Decimal(10, 6)
+  latencyMs     Int              @map("latency_ms")
+  success       Boolean
+  createdAt     DateTime         @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([documentId])
+  @@map("llm_calls")
+}
+
 // 임계값, 자동 승인 한도 등 키값 설정
 model Setting {
   key       String   @id
