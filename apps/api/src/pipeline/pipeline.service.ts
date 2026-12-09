@@ -19,10 +19,12 @@ import { callValidated } from '../llm/llm-call';
 import { LLM_PROVIDER, type LlmInput, type LlmProvider } from '../llm/llm.types';
 import { PrismaService } from '../prisma/prisma.service';
 import { PipelineQueueService } from '../queue/pipeline-queue.service';
+import { classifyOutcome } from '../routing/classify-outcome';
 import { decideRoute } from '../routing/decide-route';
 import { checkTotalMatch } from '../rules/r01-total-match';
 import { storageKey } from '../storage/storage-key';
 import { StorageService } from '../storage/storage.service';
+import { validationTargets } from './claim-readiness';
 import { contentKey, type StepModel } from './content-key';
 import { StepRunnerService, type StepTarget } from './step-runner.service';
 
@@ -30,7 +32,11 @@ import { StepRunnerService, type StepTarget } from './step-runner.service';
 
 const maskResultSchema = z.object({ maskedS3Key: z.string(), mode: z.literal('COPY') });
 
-const classifyResultSchema = z.object({ type: documentTypeSchema, attempts: z.int() });
+// 재시도까지 스키마 위반이어도 단계는 성공으로 남겨 재사용하고 분기에서 검수 큐로 보냄
+const classifyResultSchema = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), type: documentTypeSchema, attempts: z.int() }),
+  z.object({ ok: z.literal(false), issues: z.string(), attempts: z.int() }),
+]);
 
 const extractRunSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), fields: extractedDocumentSchema, attempts: z.int() }),
@@ -69,7 +75,6 @@ type ExtractResult = z.infer<typeof extractResultSchema>;
 
 // 분기 전 상태 순서, advance는 이 순서에서 앞 상태일 때만 갱신
 const PROGRESS: readonly DocumentStatus[] = ['UPLOADED', 'MASKED', 'CLASSIFIED', 'EXTRACTED', 'VALIDATED'];
-const BEFORE_EXTRACTED: DocumentStatus[] = ['UPLOADED', 'MASKED', 'CLASSIFIED'];
 
 const thresholdSettingSchema = z.number().min(0).max(1);
 export const CONFIDENCE_THRESHOLD_KEY = 'confidence_threshold';
@@ -117,7 +122,7 @@ export class PipelineService {
     await this.queue.enqueue(doc.id, 'CLASSIFY');
   }
 
-  // 분류 출력이 재시도 후에도 스키마 위반이면 단계 실패로 큐 재시도
+  // 분류 출력이 재시도 후에도 스키마 위반이면 CLASSIFY_FAILED로 검수 큐, claim의 나머지 문서는 계속 진행
   private async classify(doc: Document): Promise<void> {
     const { result } = await this.runner.run(
       this.target(doc),
@@ -126,14 +131,18 @@ export class PipelineService {
       async () => {
         const input = await this.llmInput(doc);
         const output = await callValidated((context) => this.llm.classify(input, context), documentTypeSchema);
-        if (!output.ok) {
-          throw new Error(`분류 출력 스키마 위반: ${output.issues}`);
-        }
-        return { type: output.value, attempts: output.attempts };
+        return output.ok ? { ok: true as const, type: output.value, attempts: output.attempts } : output;
       },
       this.stepModel('CLASSIFY'),
     );
-    await this.advance(doc, 'CLASSIFIED', { type: result.type });
+    const outcome = classifyOutcome(result);
+    if (outcome.next === 'NEEDS_REVIEW') {
+      await this.ensureReviewTask(doc.id, outcome.reasons);
+      await this.advance(doc, 'NEEDS_REVIEW');
+      await this.enqueueValidateIfReady(doc.claimId);
+      return;
+    }
+    await this.advance(doc, 'CLASSIFIED', { type: outcome.type });
     await this.queue.enqueue(doc.id, 'EXTRACT');
   }
 
@@ -175,20 +184,22 @@ export class PipelineService {
       this.stepModel('EXTRACT'),
     );
     await this.advance(doc, 'EXTRACTED');
+    await this.enqueueValidateIfReady(doc.claimId);
+  }
 
-    const pending = await this.prisma.document.count({ where: { claimId: doc.claimId, status: { in: BEFORE_EXTRACTED } } });
-    if (pending === 0) {
-      const siblings = await this.prisma.document.findMany({ where: { claimId: doc.claimId }, select: { id: true } });
-      for (const sibling of siblings) {
-        await this.queue.enqueue(sibling.id, 'VALIDATE');
-      }
+  // 상태 커밋 뒤 호출, claim에 EXTRACTED 전 문서가 없으면 유형이 정해진 문서 전체의 VALIDATE 등록
+  private async enqueueValidateIfReady(claimId: string): Promise<void> {
+    const siblings = await this.prisma.document.findMany({ where: { claimId }, select: { id: true, status: true, type: true } });
+    for (const id of validationTargets(siblings) ?? []) {
+      await this.queue.enqueue(id, 'VALIDATE');
     }
   }
 
   // claim 문서들의 추출값으로 실행 중인 규칙 판정, R-01은 청구서와 세부내역서에 기록
   private async validate(doc: Document): Promise<void> {
     await this.runner.run(this.target(doc), 'VALIDATE', validateResultSchema, async () => {
-      const siblings = await this.prisma.document.findMany({ where: { claimId: doc.claimId } });
+      // 분류 실패 문서는 추출 결과가 없으므로 유형이 정해진 문서만으로 판정
+      const siblings = await this.prisma.document.findMany({ where: { claimId: doc.claimId, type: { not: null } } });
       const results = await Promise.all(siblings.map((sibling) => this.extractResultOf(sibling.fileHash)));
       const fieldsList = results.map((result) => result.fields);
       const claimForm = fieldsList.find((fields): fields is ClaimForm => fields?.type === 'CLAIM_FORM');
@@ -224,14 +235,19 @@ export class PipelineService {
         threshold,
       });
       if (decision.route === 'NEEDS_REVIEW') {
-        const existing = await this.prisma.reviewTask.findFirst({ where: { documentId: doc.id } });
-        if (existing === null) {
-          await this.prisma.reviewTask.create({ data: { documentId: doc.id, reasons: decision.reasons, priority: 0 } });
-        }
+        await this.ensureReviewTask(doc.id, decision.reasons);
       }
       return { ...decision, documentConfidence: extract.documentConfidence, threshold };
     });
     await this.advance(doc, result.route);
+  }
+
+  // 문서당 검수 작업 1건, 재실행해도 새로 만들지 않음
+  private async ensureReviewTask(documentId: string, reasons: string[]): Promise<void> {
+    const existing = await this.prisma.reviewTask.findFirst({ where: { documentId } });
+    if (existing === null) {
+      await this.prisma.reviewTask.create({ data: { documentId, reasons, priority: 0 } });
+    }
   }
 
   private target(doc: Document): StepTarget {
