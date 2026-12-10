@@ -34,6 +34,7 @@ pnpm --filter api db:check    # DB 연결과 멱등 제약 확인
 pnpm --filter api s3:check    # S3 버킷 접근과 업로드, 다운로드 왕복 확인
 pnpm --filter api flow:check  # 렌더 PNG 업로드부터 분기까지 모의 응답 통합 확인, 오류 주입 없음과 있음, 중복 재사용 (로컬 인프라와 렌더 결과 필요, check 제외, 파이프라인 테이블을 비움)
 pnpm --filter api eval:real   # 실모델 소규모 수동 평가 (ANTHROPIC_API_KEY와 로컬 Postgres, 렌더 결과 필요, 실행 전 예상 비용 표시, check와 CI 제외)
+pnpm --filter api flow:real   # 실모델 워커로 업로드부터 분기까지 확인 (ANTHROPIC_API_KEY와 로컬 인프라, 렌더 결과 필요, 실행 전 예상 비용 표시, 파이프라인 테이블을 비움, check와 CI 제외)
 ```
 
 ## 코딩 규칙
