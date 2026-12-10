@@ -1,0 +1,56 @@
+import { type ClaimSetLabel, generateDataset, referenceViolations } from '@proofgate/eval';
+import { describe, expect, it } from 'vitest';
+import { evaluateClaim, violationsOf } from './rule-engine';
+import type { RuleDocument } from './rule-types';
+import { CONFIG } from './testing/rule-docs';
+
+// 합성 라벨 세트를 claim으로 보고 규칙 엔진, 라벨 기대 위반, 참조 판정기 결과를 대조
+
+const SEEDS = Array.from({ length: 25 }, (_, i) => i + 1);
+
+// 세트마다 문서별 고유 해시, 중복 세트는 다른 파일로 다시 낸 청구(SAME_FIELDS 경로)
+function toRuleDocuments(set: ClaimSetLabel): RuleDocument[] {
+  return set.documents.map((doc) => ({
+    documentId: doc.docId,
+    claimId: set.setId,
+    fileHash: `hash-${doc.docId}`,
+    type: doc.fields.type,
+    fields: doc.fields,
+  }));
+}
+
+describe('규칙 엔진과 참조 판정기 대조', () => {
+  it.each(SEEDS)('seed %i: 모든 세트의 엔진 위반 = 라벨 기대 위반 = 참조 판정기', (seed) => {
+    const { sets } = generateDataset({ seed });
+    const mismatches = sets.flatMap((set, index) => {
+      const earlier = sets.slice(0, index);
+      const engine = violationsOf(evaluateClaim({ documents: toRuleDocuments(set), priorDocuments: earlier.flatMap(toRuleDocuments) }, CONFIG));
+      const reference = referenceViolations(set, earlier, CONFIG);
+      const expected = set.expected.violations;
+      const same = JSON.stringify(engine) === JSON.stringify(expected) && JSON.stringify(reference) === JSON.stringify(expected);
+      return same ? [] : [{ setId: set.setId, scenario: set.scenario, variant: set.variant, expected, engine, reference }];
+    });
+    expect(mismatches).toEqual([]);
+  });
+
+  it('R-03 세트를 같은 파일로 다시 내면 SAME_FILE로 잡음', () => {
+    const { sets } = generateDataset({ seed: 42 });
+    const duplicate = sets.find((set) => set.scenario === 'R-03');
+    const original = sets.find((set) => set.setId === duplicate?.expected.duplicateOf);
+    if (duplicate === undefined || original === undefined) throw new Error('R-03 세트 없음');
+
+    const sameFiles = toRuleDocuments(duplicate).map((doc) => ({ ...doc, fileHash: `hash-${doc.documentId.replace(duplicate.setId, original.setId)}` }));
+    const r03 = evaluateClaim({ documents: sameFiles, priorDocuments: toRuleDocuments(original) }, CONFIG).find((check) => check.ruleId === 'R-03');
+    expect(r03).toMatchObject({ passed: false, code: 'SAME_FILE', detail: { sameFile: true, sameFields: true, duplicateOf: [original.setId] } });
+  });
+
+  it('정상 세트 원본은 뒤 세트와 비교하지 않으므로 R-03이 붙지 않음', () => {
+    const { sets } = generateDataset({ seed: 42 });
+    const duplicate = sets.find((set) => set.scenario === 'R-03');
+    const original = sets.find((set) => set.setId === duplicate?.expected.duplicateOf);
+    if (original === undefined) throw new Error('원 세트 없음');
+    const index = sets.indexOf(original);
+    const checks = evaluateClaim({ documents: toRuleDocuments(original), priorDocuments: sets.slice(0, index).flatMap(toRuleDocuments) }, CONFIG);
+    expect(violationsOf(checks)).toEqual([]);
+  });
+});

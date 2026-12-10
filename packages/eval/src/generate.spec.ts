@@ -1,53 +1,12 @@
-import type { ExtractedDocument } from '@proofgate/schema';
 import { describe, expect, it } from 'vitest';
 import { generatorConfigSchema } from './config.js';
-import { addYears, isAfter } from './dates.js';
 import { DEPARTMENTS, GIVEN_SYLLABLES, PLACE_SYLLABLES, SURNAMES } from './fake-data.js';
 import { generateDataset } from './generate.js';
-import { type ClaimSetLabel, type RuleId, claimSetLabelSchema } from './label-schema.js';
+import { type ClaimSetLabel, claimSetLabelSchema } from './label-schema.js';
+import { referenceViolations } from './reference-judge.js';
 
 const LIMIT = 1_000_000;
 const DEADLINE_YEARS = 3;
-
-type FieldsOf<T extends ExtractedDocument['type']> = Extract<ExtractedDocument, { type: T }>;
-
-function find<T extends ExtractedDocument['type']>(set: ClaimSetLabel, type: T): FieldsOf<T> | undefined {
-  return set.documents.find((doc) => doc.fields.type === type)?.fields as FieldsOf<T> | undefined;
-}
-
-// 생성기와 독립적으로 SPEC 4절 규칙을 다시 구현한 참조 판정기, 판정에 필요한 서류가 없으면 판정 불가
-function referenceViolations(set: ClaimSetLabel, earlier: readonly ClaimSetLabel[]): RuleId[] {
-  const claim = find(set, 'CLAIM_FORM');
-  const bill = find(set, 'ITEMIZED_BILL');
-  const receipt = find(set, 'RECEIPT');
-  const violations: RuleId[] = [];
-
-  if (claim && bill) {
-    const sum = (bill.items ?? []).reduce((acc, item) => acc + (item.amount ?? 0), 0);
-    if (sum !== bill.total || bill.total !== claim.claimAmount) violations.push('R-01');
-  }
-  if (!claim || !bill || !receipt) violations.push('R-02');
-
-  const key = (s: ClaimSetLabel) => {
-    const c = find(s, 'CLAIM_FORM');
-    const b = find(s, 'ITEMIZED_BILL');
-    return c && b ? [c.claimant, b.treatmentDate, c.claimAmount, b.hospital].join('|') : null;
-  };
-  const own = key(set);
-  if (own !== null && earlier.some((s) => key(s) === own)) violations.push('R-03');
-
-  const treatmentDate = bill?.treatmentDate ?? receipt?.treatmentDate;
-  if (claim?.claimDate && treatmentDate) {
-    const late = isAfter(treatmentDate, claim.claimDate);
-    const overdue = isAfter(claim.claimDate, addYears(treatmentDate, DEADLINE_YEARS));
-    if (late || overdue) violations.push('R-04');
-  }
-  if (claim && (claim.claimAmount ?? 0) > LIMIT) violations.push('R-05');
-  if (claim && receipt && claim.claimant !== receipt.patientName) violations.push('R-06');
-  if (bill && receipt && bill.hospital !== receipt.hospital) violations.push('R-07');
-
-  return violations;
-}
 
 describe('generateDataset 결정성', () => {
   it('같은 시드는 같은 결과', () => {
@@ -101,7 +60,7 @@ describe('generateDataset 라벨', () => {
     const { sets } = generateDataset({ seed });
 
     sets.forEach((set, index) => {
-      expect({ setId: set.setId, violations: referenceViolations(set, sets.slice(0, index)) }).toEqual({
+      expect({ setId: set.setId, violations: referenceViolations(set, sets.slice(0, index), { claimDeadlineYears: DEADLINE_YEARS, autoApproveLimit: LIMIT }) }).toEqual({
         setId: set.setId,
         violations: set.expected.violations,
       });
