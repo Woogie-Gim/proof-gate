@@ -1,21 +1,34 @@
-import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { type ClaimSetLabel, claimSetLabelSchema } from '@proofgate/eval';
-import { PrismaPg } from '@prisma/adapter-pg';
-import { Queue } from 'bullmq';
+import type { ClaimSetLabel } from '@proofgate/eval';
 import { config } from 'dotenv';
 import { z } from 'zod';
-import { PrismaClient } from '../src/generated/prisma/client';
 import { ERROR_KINDS, type ErrorKind, type InjectionConfig, NO_INJECTION, planInjections } from '../src/llm/error-injection';
 import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
 import { MockLlmProvider } from '../src/llm/mock-llm.provider';
 import { contentKey } from '../src/pipeline/content-key';
 import { PipelineQueueService } from '../src/queue/pipeline-queue.service';
-import { PIPELINE_QUEUE } from '../src/queue/queue.constants';
-import { sha256Hex } from '../src/storage/storage-key';
+import {
+  CONTENT_STEPS,
+  EVAL_OUT,
+  type SetInput,
+  type SetOutcome,
+  assertBuilt,
+  closeFlowContext,
+  collect as collectOutcome,
+  createFlowContext,
+  loadSetFiles,
+  readLabel,
+  readRenderedSetIds,
+  reasonsOf,
+  resetPipeline,
+  sleep,
+  startProcess,
+  upload as uploadSet,
+  waitForApi,
+  waitForFinal as waitForClaims,
+} from './flow-support';
 
 // 모의 응답 한 흐름 통합 확인, 렌더한 PNG를 업로드해 분기까지 완주시키고 기대 분기와 비교
 // 로컬 Postgres, Redis, SeaweedFS와 빌드된 dist가 필요해 pnpm run check에는 넣지 않음
@@ -35,48 +48,17 @@ const { values } = parseArgs({
   },
 });
 
-const REPO_ROOT = resolve(__dirname, '../../..');
-const API_DIR = resolve(__dirname, '..');
-const EVAL_OUT = join(REPO_ROOT, 'packages/eval/out');
-const RENDER_DIR = join(EVAL_OUT, 'render');
 const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
 const PORT = Number(values.port);
 const TIMEOUT_MS = Number(values.timeout) * 1000;
-const FINAL_STATUSES = ['AUTO_APPROVED', 'NEEDS_REVIEW'] as const;
-const CONTENT_STEPS = ['MASK', 'CLASSIFY', 'EXTRACT'] as const;
 const IMPLEMENTED_RULES = new Set(['R-01']);
 
-const databaseUrl = z.string().parse(process.env.DATABASE_URL);
-const redisUrl = new URL(z.string().parse(process.env.REDIS_URL));
-if (!['localhost', '127.0.0.1'].includes(new URL(databaseUrl).hostname)) {
-  throw new Error('flow:check는 파이프라인 테이블을 비우므로 로컬 DB에서만 실행');
-}
-
-const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
-const queue = new Queue(PIPELINE_QUEUE, { connection: { host: redisUrl.hostname, port: Number(redisUrl.port || 6379) } });
-const pipelineQueue = new PipelineQueueService(queue);
-
-const manifestSchema = z.object({ files: z.array(z.object({ docId: z.string(), type: z.string(), png: z.string() })) });
-
-interface SetInput {
-  label: ClaimSetLabel;
-  files: { docId: string; path: string; fileHash: string; bytes: Buffer }[];
-}
-
-interface DocOutcome {
-  docId: string;
-  type: string;
-  status: string;
-  reasons: string[];
-  fileHash: string;
-}
-
-interface SetOutcome {
-  input: SetInput;
-  claimId: string;
-  documents: DocOutcome[];
-  status: string;
-}
+const ctx = createFlowContext(PORT, 'flow:check');
+const { prisma } = ctx;
+const pipelineQueue = new PipelineQueueService(ctx.queue);
+const upload = (set: SetInput) => uploadSet(ctx, set);
+const waitForFinal = (claimIds: string[]) => waitForClaims(ctx, claimIds, TIMEOUT_MS);
+const collect = (set: SetInput, claimId: string) => collectOutcome(ctx, set, claimId);
 
 const failures: string[] = [];
 function check(ok: boolean, message: string): void {
@@ -86,16 +68,8 @@ function check(ok: boolean, message: string): void {
 
 // 렌더 매니페스트와 라벨에서 세트를 고르고 PNG 해시로 픽스처 인덱스 작성
 async function loadSets(): Promise<SetInput[]> {
-  const manifestPath = join(RENDER_DIR, 'manifest.json');
-  if (!existsSync(manifestPath)) {
-    throw new Error('렌더 결과 없음, pnpm --filter eval render -- --seed 42 먼저 실행');
-  }
-  const manifest = manifestSchema.parse(JSON.parse(await readFile(manifestPath, 'utf8')));
   const level = Number(values.level);
-  const setIds = [...new Set(manifest.files.map((file) => file.png.split('/')[0] ?? ''))];
-  const labels = await Promise.all(
-    setIds.map(async (setId) => claimSetLabelSchema.parse(JSON.parse(await readFile(join(EVAL_OUT, 'labels', `${setId}.json`), 'utf8')))),
-  );
+  const labels = await Promise.all((await readRenderedSetIds()).map(readLabel));
 
   const perScenario = Number(values['per-scenario']);
   const requested = values.sets?.split(',');
@@ -110,91 +84,14 @@ async function loadSets(): Promise<SetInput[]> {
   const index: MockFixtureIndex = {};
   const sets: SetInput[] = [];
   for (const label of selected) {
-    const files = [];
-    for (const doc of label.documents) {
-      const path = join(RENDER_DIR, label.setId, `${doc.fields.type}-L${level}.png`);
-      const bytes = await readFile(path);
-      const fileHash = sha256Hex(bytes);
-      index[fileHash] = { setId: label.setId, docId: doc.docId, fields: doc.fields };
-      files.push({ docId: doc.docId, path, fileHash, bytes });
+    const set = await loadSetFiles(label, level);
+    for (const file of set.files) {
+      index[file.fileHash] = { setId: label.setId, docId: file.docId, fields: file.fields };
     }
-    sets.push({ label, files });
+    sets.push(set);
   }
   await writeFile(FIXTURES_PATH, `${JSON.stringify(index)}\n`);
   return sets;
-}
-
-// 이전 실행의 단계 결과가 재사용되지 않도록 파이프라인 테이블과 큐 비움
-async function reset(): Promise<void> {
-  await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE audit_logs, decisions, review_tasks, validations, extractions, pipeline_steps, documents, claims CASCADE',
-  );
-  await queue.obliterate({ force: true });
-}
-
-function startProcess(entry: string, env: NodeJS.ProcessEnv): ChildProcess {
-  const child = spawn(process.execPath, [join('dist', entry)], { cwd: API_DIR, env, stdio: ['ignore', 'ignore', 'pipe'] });
-  child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(`[${entry}] ${chunk.toString()}`));
-  return child;
-}
-
-async function sleep(ms: number): Promise<void> {
-  await new Promise((done) => setTimeout(done, ms));
-}
-
-async function waitForApi(): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(`http://localhost:${PORT}/health`)).ok) return;
-    } catch {
-      // 기동 전 연결 거부는 재시도
-    }
-    await sleep(300);
-  }
-  throw new Error('API 기동 대기 시간 초과');
-}
-
-const uploadResponseSchema = z.object({ claimId: z.string(), documents: z.array(z.object({ id: z.string(), fileHash: z.string() })) });
-
-async function upload(set: SetInput): Promise<string> {
-  const form = new FormData();
-  for (const file of set.files) {
-    form.append('files', new Blob([new Uint8Array(file.bytes)], { type: 'image/png' }), `${file.docId}.png`);
-  }
-  const response = await fetch(`http://localhost:${PORT}/documents`, { method: 'POST', body: form });
-  if (!response.ok) {
-    throw new Error(`업로드 실패 ${set.label.setId}: ${response.status} ${await response.text()}`);
-  }
-  return uploadResponseSchema.parse(await response.json()).claimId;
-}
-
-async function waitForFinal(claimIds: string[]): Promise<void> {
-  const deadline = Date.now() + TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const pending = await prisma.document.count({ where: { claimId: { in: claimIds }, status: { notIn: [...FINAL_STATUSES] } } });
-    if (pending === 0) return;
-    await sleep(300);
-  }
-  const stuck = await prisma.document.findMany({ where: { claimId: { in: claimIds }, status: { notIn: [...FINAL_STATUSES] } }, select: { id: true, status: true } });
-  throw new Error(`분기 대기 시간 초과, 미완료 ${stuck.length}건: ${stuck.map((doc) => `${doc.id}=${doc.status}`).join(', ')}`);
-}
-
-function toReasons(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((reason): reason is string => typeof reason === 'string') : [];
-}
-
-async function collect(set: SetInput, claimId: string): Promise<SetOutcome> {
-  const docs = await prisma.document.findMany({ where: { claimId }, include: { reviewTasks: true }, orderBy: { createdAt: 'asc' } });
-  const documents = docs.map((doc) => ({
-    docId: set.files.find((file) => file.fileHash === doc.fileHash)?.docId ?? doc.id,
-    type: doc.type ?? '-',
-    status: doc.status,
-    reasons: toReasons(doc.reviewTasks[0]?.reasons),
-    fileHash: doc.fileHash,
-  }));
-  const status = documents.some((doc) => doc.status === 'NEEDS_REVIEW') ? 'NEEDS_REVIEW' : 'AUTO_APPROVED';
-  return { input: set, claimId, documents, status };
 }
 
 // 현재 구현(R-01만)으로 잡을 수 있는 위반만 반영한 기대 분기, 주입 시나리오는 검출 보장 오류도 반영
@@ -207,7 +104,7 @@ const DETECTABLE: ReadonlySet<ErrorKind> = new Set(['nullField', 'runMismatch', 
 
 async function runScenario(name: string, injection: InjectionConfig, sets: SetInput[]): Promise<SetOutcome[]> {
   console.log(`\n=== 시나리오: ${name} ===`);
-  await reset();
+  await resetPipeline(ctx);
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PORT: String(PORT),
@@ -223,7 +120,7 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
   const api = startProcess('main.js', env);
   const worker = startProcess('worker.js', env);
   try {
-    await waitForApi();
+    await waitForApi(ctx);
     const started = Date.now();
     const claimIds = [];
     for (const set of sets) claimIds.push(await upload(set));
@@ -250,7 +147,7 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
           현재구현기대: unimplemented.length > 0 && !detectable ? `${expected} (${unimplemented.join(',')}=W4)` : expected,
           실제: outcome.status,
           일치: verdict,
-          사유: [...new Set(outcome.documents.flatMap((doc) => doc.reasons))].join(',') || '-',
+          사유: reasonsOf(outcome),
           주입: injected.join(',') || '-',
         };
       }),
@@ -356,9 +253,7 @@ async function duplicateChecks(original: SetOutcome | undefined): Promise<void> 
 }
 
 async function main(): Promise<void> {
-  if (!existsSync(join(API_DIR, 'dist/main.js')) || !existsSync(join(API_DIR, 'dist/worker.js'))) {
-    throw new Error('dist 없음, pnpm --filter api build 먼저 실행');
-  }
+  assertBuilt();
   const sets = await loadSets();
   console.log(`세트 ${sets.length}개 (L${values.level} PNG), 픽스처 ${FIXTURES_PATH}`);
 
@@ -379,6 +274,5 @@ main()
     process.exitCode = 1;
   })
   .finally(async () => {
-    await queue.close();
-    await prisma.$disconnect();
+    await closeFlowContext(ctx);
   });
