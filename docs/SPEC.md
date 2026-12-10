@@ -69,6 +69,50 @@ packages/schema의 Zod 스키마가 기준이며 `type` 필드로 문서 유형�
 | R-06 | 청구서 청구인과 영수증 환자명 일치 | 검수 큐 |
 | R-07 | 세부내역서와 영수증의 의료기관 일치 | 검수 큐 |
 
+### 4.1 규칙 판정 상세
+
+규칙 엔진은 `apps/api/src/rules`의 순수 함수이며 DB 없이 단위 테스트합니다. VALIDATE 단계가 입력을 모아 넘기고 결과를 validations에 기록합니다.
+
+- 입력: claim 문서 목록(document_id, file_hash, 유형, 규칙 값), 분류 실패 문서 수, R-03용 앞선 claim 문서 목록, 설정(청구 기한, 자동 승인 한도). 규칙 값은 1회차 추출값이고 1회차가 스키마 위반이면 2회차 값입니다(7.5). 같은 유형이 2건 이상이면 규칙 값이 있는 첫 문서를 씁니다.
+- 결과: 규칙마다 `{ ruleId, applicable, passed, code, evidence, detail }`. applicable=false(판정 불가)면 passed=true입니다. code는 위반 세부 사유이고 evidence는 문제가 된 문서와 필드 목록 `{ documentId, type, field, value }`입니다. 분기 사유 코드(7.5)는 규칙 ID이고 세부 code와 근거는 validations.detail과 VALIDATE 단계 결과에 남깁니다.
+- 판정 불가: 규칙에 필요한 서류가 없거나 값이 null이면 판정 불가입니다. 빠진 서류는 R-02가, null 값은 NULL_FIELD 분기가 따로 잡습니다.
+- 이름과 기관명 비교(R-03 키, R-06, R-07)는 앞뒤 공백과 내부 공백을 모두 지운 뒤 완전 일치로 봅니다. 모델이 "홍 길순"처럼 띄어 읽어도 같은 값으로 보기 위해서입니다.
+
+| ID | 판정 | 세부 사유 code | 근거 필드 | 기록 문서 |
+| --- | --- | --- | --- | --- |
+| R-01 | 세부내역서 항목 합계 = 청구서 청구 금액. total은 쓰지 않음 | TOTAL_MISMATCH | 세부내역서 items, 청구서 claimAmount | 청구서, 세부내역서 |
+| R-02 | 청구서, 세부내역서, 영수증이 각 1건. 통장 사본은 필수 아님 | MISSING_DOCUMENT, TYPE_CONFLICT | 빠진 유형 또는 겹친 문서의 type | claim의 유형이 정해진 전 문서 |
+| R-03 | 앞선 다른 claim과 같은 파일이거나 핵심 필드 키가 같음. 통장 사본 제외 | SAME_FILE, SAME_FIELDS | file_hash 또는 키 필드, 상대 claim과 문서 | claim의 유형이 정해진 전 문서 |
+| R-04 | 진료일 <= 청구일 이고 청구일 <= 진료일 + 청구 기한 | TREATMENT_AFTER_CLAIM, DEADLINE_EXCEEDED | 청구서 claimDate, 세부내역서와 영수증 treatmentDate | 청구서, 세부내역서, 영수증 |
+| R-05 | 청구서 청구 금액 <= 자동 승인 한도 | OVER_LIMIT | 청구서 claimAmount | 청구서 |
+| R-06 | 청구서 청구인 = 영수증 환자명 | CLAIMANT_MISMATCH | 청구서 claimant, 영수증 patientName | 청구서, 영수증 |
+| R-07 | 세부내역서 의료기관 = 영수증 의료기관 | HOSPITAL_MISMATCH | 세부내역서와 영수증 hospital | 세부내역서, 영수증 |
+
+R-02 필수서류와 분류 실패, 오분류
+
+- 필수 유형이 빠지면 MISSING_DOCUMENT입니다. claim에 분류 실패(CLASSIFY_FAILED) 문서가 있으면 빠진 서류가 그 문서일 수 있으므로 detail.cause=`UNCLASSIFIED_PRESENT`, followUp=`REVIEW`(검수자가 원본 확인)로 두고, 없으면 cause=`NOT_SUBMITTED`, followUp=`REQUEST_INFO`(보완 요청 후보)로 둡니다. 두 경우 모두 지금은 검수 큐이며 보완 요청 흐름(WAITING)은 W6에서 followUp을 씁니다.
+- 같은 유형이 2건 이상이면 TYPE_CONFLICT입니다. 실제로 두 번 낸 경우와 다른 서류가 그 유형으로 오분류된 경우를 엔진이 구분할 수 없으므로 검수 큐로 보냅니다.
+- 오분류로 청구서나 세부내역서가 다른 유형이 되면 R-01은 판정 불가로 남지만, 빠진 유형(MISSING_DOCUMENT) 또는 겹친 유형(TYPE_CONFLICT)으로 R-02가 claim의 모든 문서에 사유를 남깁니다. 7.7에서 확인된, 오분류 시 R-01 사유가 빠지던 한계를 R-02가 대신 잡습니다.
+- 한계: 필수 유형이 원래 빠진 claim에서 다른 서류가 바로 그 유형으로 오분류되면(예: 영수증 없는 claim의 통장 사본이 영수증으로 분류) 유형 구성은 정상으로 보입니다. 이 문서는 그 유형 스키마로 추출되어 null 필드가 생기므로 NULL_FIELD로 검수 큐에 가지만 R-02 사유는 붙지 않습니다.
+
+R-03 중복 청구
+
+- SAME_FILE: 이 claim보다 먼저 만들어진 다른 claim에 같은 file_hash 문서가 있습니다. 같은 파일을 새 claim으로 다시 올린 경우이며, 내용 단계 결과는 재사용하되(7.2) 청구는 중복으로 검수 큐에 보냅니다. 같은 claim 안에서 같은 파일이 두 번 들어오면 R-02 TYPE_CONFLICT가 잡습니다.
+- SAME_FIELDS: 파일은 다르지만 claim 핵심 키 `청구인|진료일|청구 금액|의료기관`이 앞선 claim과 같습니다. 청구인과 청구 금액은 청구서, 진료일과 의료기관은 세부내역서 값이고 세부내역서가 없으면 영수증 값입니다. 키 값 중 하나라도 없으면 SAME_FIELDS는 판정 불가입니다. 다시 스캔하거나 다시 찍은 서류로 같은 청구를 내는 경우입니다.
+- 통장 사본은 청구마다 같은 파일을 정상적으로 다시 내므로 SAME_FILE 비교에서 뺍니다.
+- 근거에는 이 claim의 문서와 함께 상대 claim_id, document_id를 남깁니다.
+- 한계: 비교 대상은 검증 시점에 추출이 끝난 앞선 claim입니다. 앞선 claim이 아직 처리 중이면 SAME_FIELDS 비교에서 빠지고, 나중에 검증되는 앞선 claim은 뒤 claim을 보지 않습니다. SAME_FILE은 업로드 시점에 기록된 file_hash로 보므로 처리 순서와 무관합니다.
+
+R-04, R-05 설정값
+
+| 환경변수 | 기본값 (가안) | 의미 |
+| --- | --- | --- |
+| RULE_CLAIM_DEADLINE_YEARS | 3 | R-04 청구 기한(년). 진료일 + N년 당일까지 통과, 2월 29일 + N년이 평년이면 3월 1일 |
+| RULE_AUTO_APPROVE_LIMIT_KRW | 1000000 | R-05 자동 승인 한도(원). 같은 금액은 통과 |
+
+- 진료일이 청구일과 같은 날이면 통과입니다. 세부내역서와 영수증의 진료일을 각각 판정하고 하나라도 어기면 위반입니다.
+- 관리자 설정(settings) 우선 적용은 W6 설정 화면에서 다룹니다. 합성 생성기 기본값(packages/eval config)과 같은 값을 씁니다.
+
 ## 5. 데이터 모델
 
 | 테이블 | 주요 컬럼 |
@@ -278,7 +322,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 ### 7.5 검증, 신뢰도, 분기
 
-- 검증: R-01만 실행합니다. 세부내역서 항목 합계와 청구서 청구 금액을 비교하고 결과를 분류 결과가 청구서 또는 세부내역서인 문서에 기록합니다. 두 문서 중 하나가 없거나 값이 null이면 판정 불가로 보고 passed=true, detail.applicable=false로 기록합니다. 규칙에 쓰는 값은 1회차 추출값이고, 1회차가 스키마 위반이면 2회차 값입니다.
+- 검증: 규칙 엔진이 claim 단위로 R-01~R-07을 판정하고(4.1), 문서마다 그 문서가 기록 대상인 규칙 결과만 validations에 기록합니다. 판정 불가는 passed=true, detail.applicable=false입니다. 규칙에 쓰는 값은 1회차 추출값이고, 1회차가 스키마 위반이면 2회차 값입니다. 문서의 위반 목록은 그 문서에 기록된 규칙 중 applicable이고 passed=false인 규칙 ID입니다.
 - 필드 신뢰도: 두 회차 값이 같고 null이 아니면 1.0, 값이 다르면 0.5, 어느 회차든 null이면 0입니다. 배열 필드(items)는 전체를 깊게 비교합니다.
 - 문서 신뢰도: 핵심 필드 신뢰도의 최솟값입니다. 핵심 필드는 문서 유형별 전 필드입니다.
 - 임계값: settings의 `confidence_threshold`를 읽고, 없으면 환경변수 `CONFIDENCE_THRESHOLD_DEFAULT`(기본 0.8)를 씁니다.
