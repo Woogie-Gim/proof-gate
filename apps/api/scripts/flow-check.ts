@@ -51,7 +51,6 @@ const { values } = parseArgs({
 const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
 const PORT = Number(values.port);
 const TIMEOUT_MS = Number(values.timeout) * 1000;
-const IMPLEMENTED_RULES = new Set(['R-01']);
 
 const ctx = createFlowContext(PORT, 'flow:check');
 const { prisma } = ctx;
@@ -59,6 +58,9 @@ const pipelineQueue = new PipelineQueueService(ctx.queue);
 const upload = (set: SetInput) => uploadSet(ctx, set);
 const waitForFinal = (claimIds: string[]) => waitForClaims(ctx, claimIds, TIMEOUT_MS);
 const collect = (set: SetInput, claimId: string) => collectOutcome(ctx, set, claimId);
+
+// R-03 원 세트처럼 비교표 밖에서 함께 올리는 보조 세트
+const auxiliary = new Set<string>();
 
 const failures: string[] = [];
 function check(ok: boolean, message: string): void {
@@ -80,6 +82,14 @@ async function loadSets(): Promise<SetInput[]> {
     counts.set(label.scenario, count + 1);
     return count < perScenario;
   });
+  // R-03 세트는 원 세트가 먼저 처리돼 있어야 중복으로 판정되므로 원 세트를 보조로 추가
+  for (const label of [...selected]) {
+    const original = labels.find((candidate) => candidate.setId === label.expected.duplicateOf);
+    if (original !== undefined && !selected.includes(original)) {
+      selected.unshift(original);
+      auxiliary.add(original.setId);
+    }
+  }
 
   const index: MockFixtureIndex = {};
   const sets: SetInput[] = [];
@@ -94,9 +104,9 @@ async function loadSets(): Promise<SetInput[]> {
   return sets;
 }
 
-// 현재 구현(R-01만)으로 잡을 수 있는 위반만 반영한 기대 분기, 주입 시나리오는 검출 보장 오류도 반영
-function implementedExpectation(label: ClaimSetLabel): string {
-  return label.expected.violations.some((rule) => IMPLEMENTED_RULES.has(rule)) ? 'NEEDS_REVIEW' : 'AUTO_APPROVED';
+// 라벨 기대 분기, 주입 시나리오는 검출 보장 오류가 있으면 NEEDS_REVIEW
+function labelExpectation(label: ClaimSetLabel): string {
+  return label.expected.route;
 }
 
 // 회차 비교, null, 스키마 위반으로 반드시 드러나는 주입 종류, 두 회차 같은 값 변경은 제외
@@ -122,29 +132,38 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
   try {
     await waitForApi(ctx);
     const started = Date.now();
-    const claimIds = [];
-    for (const set of sets) claimIds.push(await upload(set));
-    await waitForFinal(claimIds);
+    // R-03 세트는 앞선 claim 추출이 끝난 뒤 검증돼야 하므로 나머지 세트 분기 후 업로드
+    const claimIdOf = new Map<SetInput, string>();
+    for (const phase of [sets.filter((set) => set.label.scenario !== 'R-03'), sets.filter((set) => set.label.scenario === 'R-03')]) {
+      const ids = [];
+      for (const set of phase) {
+        const claimId = await upload(set);
+        claimIdOf.set(set, claimId);
+        ids.push(claimId);
+      }
+      await waitForFinal(ids);
+    }
     console.log(`${sets.length}세트, 문서 ${sets.reduce((sum, set) => sum + set.files.length, 0)}건 분기 완료 (${((Date.now() - started) / 1000).toFixed(1)}s)`);
 
-    const outcomes = [];
-    for (const [index, set] of sets.entries()) outcomes.push(await collect(set, claimIds[index] ?? ''));
+    const all: SetOutcome[] = [];
+    for (const set of sets) all.push(await collect(set, claimIdOf.get(set) ?? ''));
+    if (auxiliary.size > 0) console.log(`보조 세트(R-03 원 세트, 비교표 제외): ${[...auxiliary].join(', ')}`);
+    const outcomes = all.filter((outcome) => !auxiliary.has(outcome.input.label.setId));
 
     console.table(
       outcomes.map((outcome) => {
         const kindsByDoc = outcome.documents.map((doc) => ({ doc, kinds: planInjections(injection, doc.fileHash) }));
         const injected = kindsByDoc.flatMap(({ doc, kinds }) => kinds.map((kind) => `${doc.docId.replace(/^set-\d{4}-/, '')}:${kind}`));
         const detectable = kindsByDoc.some(({ kinds }) => kinds.some((kind) => DETECTABLE.has(kind)));
-        const expected = detectable ? 'NEEDS_REVIEW' : implementedExpectation(outcome.input.label);
-        const unimplemented = outcome.input.label.expected.violations.filter((rule) => !IMPLEMENTED_RULES.has(rule));
-        // 값 변경은 R-01 금액에 걸릴 때만 드러나므로 기대와 다르면 판단 보류로 표시
+        const expected = detectable ? 'NEEDS_REVIEW' : labelExpectation(outcome.input.label);
+        // 값 변경은 규칙에 걸리는 필드일 때만 드러나므로 기대와 다르면 판단 보류로 표시
         const onlyValueChange = injected.length > 0 && !detectable;
         const verdict = outcome.status === expected ? 'O' : onlyValueChange ? '△' : 'X';
         return {
           set: outcome.input.label.setId,
           scenario: outcome.input.label.scenario,
           라벨기대: outcome.input.label.expected.route,
-          현재구현기대: unimplemented.length > 0 && !detectable ? `${expected} (${unimplemented.join(',')}=W4)` : expected,
+          기대: expected,
           실제: outcome.status,
           일치: verdict,
           사유: reasonsOf(outcome),
@@ -154,8 +173,13 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
     );
 
     if (name === '주입 없음') {
-      const mismatched = outcomes.filter((outcome) => outcome.status !== implementedExpectation(outcome.input.label));
-      check(mismatched.length === 0, `주입 없음: 전 세트가 현재 구현 기준 기대 분기와 일치 (불일치 ${mismatched.length})`);
+      const mismatched = outcomes.filter((outcome) => outcome.status !== labelExpectation(outcome.input.label));
+      check(mismatched.length === 0, `주입 없음: 전 세트가 라벨 기대 분기와 일치 (불일치 ${mismatched.length})`);
+      const reasonMismatch = outcomes.filter((outcome) => {
+        const reasons = new Set(outcome.documents.flatMap((doc) => doc.reasons));
+        return outcome.input.label.expected.violations.some((rule) => !reasons.has(rule));
+      });
+      check(reasonMismatch.length === 0, `주입 없음: 위반 세트마다 기대 규칙 ID가 사유에 포함 (누락 ${reasonMismatch.length})`);
       await duplicateChecks(outcomes[0]);
     } else {
       reportInjection(injection, outcomes);
@@ -180,11 +204,11 @@ function reportInjection(injection: InjectionConfig, outcomes: SetOutcome[]): vo
   const missed = docs.filter((doc) => planInjections(injection, doc.fileHash).some((kind) => DETECTABLE.has(kind)) && doc.status !== 'NEEDS_REVIEW');
   check(missed.length === 0, `주입 있음: 검출 보장 오류가 주입된 문서는 모두 NEEDS_REVIEW (누락 ${missed.length})`);
 
-  const escaped = docs.filter((doc) => {
-    const kinds = planInjections(injection, doc.fileHash);
-    return kinds.length > 0 && kinds.every((kind) => kind === 'valueChange') && doc.status === 'AUTO_APPROVED';
-  });
-  console.log(`참고  두 회차가 같은 값 변경만 주입되어 자동 승인된 문서 ${escaped.length}건: ${escaped.map((doc) => doc.docId).join(', ') || '-'}`);
+  const valueChanged = docs.filter((doc) => planInjections(injection, doc.fileHash).includes('valueChange'));
+  console.log('\n값 변경 주입 문서별 분기');
+  console.table(valueChanged.map((doc) => ({ 문서: doc.docId, 주입: planInjections(injection, doc.fileHash).join(','), 상태: doc.status, 사유: doc.reasons.join(',') || '-' })));
+  const escaped = valueChanged.filter((doc) => planInjections(injection, doc.fileHash).every((kind) => kind === 'valueChange') && doc.status === 'AUTO_APPROVED');
+  console.log(`참고  두 회차가 같은 값 변경만 주입되어 자동 승인된 문서 ${escaped.length}건 / 값 변경 ${valueChanged.length}건: ${escaped.map((doc) => doc.docId).join(', ') || '-'}`);
 }
 
 // 모의 제공자의 모델과 프롬프트 버전으로 계산한 내용 단계 키 (SPEC 7.2)
@@ -224,8 +248,13 @@ async function duplicateChecks(original: SetOutcome | undefined): Promise<void> 
   check(contentStarted === 0, `새 문서의 MASK, CLASSIFY, EXTRACT 실행 0건 (모델 호출 없음)`);
   check(contentReused === hashes.length * CONTENT_STEPS.length, `내용 단계 STEP_REUSED ${contentReused}건 = 문서 ${hashes.length} x 3`);
 
-  const statusesOf = (outcome: SetOutcome) => outcome.documents.map((doc) => `${doc.fileHash}:${doc.status}`).sort();
-  check(JSON.stringify(statusesOf(again)) === JSON.stringify(statusesOf(original)), `재업로드 최종 상태가 원 업로드와 같음 (${again.status})`);
+  // 같은 파일을 새 claim으로 다시 내면 R-03 SAME_FILE로 검수 (SPEC 4.1)
+  const r03 = await prisma.validation.findMany({ where: { documentId: { in: newDocIds }, ruleId: 'R-03' }, select: { passed: true, detail: true } });
+  const codeOf = (detail: unknown) => z.object({ code: z.string().nullable() }).safeParse(detail).data?.code;
+  const sameFile = r03.filter((row) => !row.passed && codeOf(row.detail) === 'SAME_FILE').length;
+  const typedCount = again.documents.filter((doc) => doc.type !== '-').length;
+  check(again.status === 'NEEDS_REVIEW' && again.documents.every((doc) => doc.type === '-' || doc.reasons.includes('R-03')), `재업로드 claim은 NEEDS_REVIEW, 문서마다 사유 R-03 (${reasonsOf(again)})`);
+  check(sameFile === typedCount, `재업로드 문서의 R-03 code SAME_FILE ${sameFile}건 = 유형이 정해진 문서 ${typedCount}건`);
 
   console.log('\n--- 중복 확인: 끝난 문서 MASK 잡 재등록 ---');
   const target = original.documents[0];
