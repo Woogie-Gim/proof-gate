@@ -235,7 +235,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 ## 7. 파이프라인 실행
 
-업로드부터 분기까지의 실행 규칙입니다. 7.6의 임시 구현은 표에 적은 주차에 교체합니다.
+업로드부터 분기까지의 실행 규칙입니다. 7.6의 임시 구현은 표에 적은 주차에 교체하고, 교체한 항목은 완료로 표시합니다.
 
 ### 7.1 흐름과 상태 전이
 
@@ -344,10 +344,10 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 | 마스킹 | 원본 복사 | 민감 필드 마스킹 | 실제 개인정보 서류 투입 전 | apps/api/src/pipeline/pipeline.service.ts |
 | 불일치 필드 판정 | 없음 (대형 모델 호출 경로만 있음) | 두 회차가 어긋난 필드를 대형 모델이 판정 | W5 | apps/api/src/llm |
 | 입력 형식 | PNG만 (PDF는 분류 실패) | PDF 입력 | 미정 | apps/api/src/llm |
-| 규칙 | R-01만 실행 | R-02~R-07 추가, 청구 세트 단위 판정 | W4 | apps/api/src/rules |
+| 규칙 | 완료: R-01~R-07 규칙 엔진, claim 단위 판정 (4.1) | 기한과 한도를 settings 관리자 설정으로 | W4 완료, 설정 화면은 W6 | apps/api/src/rules |
 | 필드 신뢰도 | 회차 일치와 null만 사용 | 규칙 통과 여부, 모델 자기평가 조합 | W5 | apps/api/src/confidence |
 | 핵심 필드 | 유형별 전 필드 | 평가 결과로 선정 | W5 | apps/api/src/confidence |
-| 분기 | 7.5 표 | 자동 승인 한도(R-05), 튜닝된 임계값 | W4, W5 | apps/api/src/routing |
+| 분기 | 7.5 표, 자동 승인 한도는 R-05 위반으로 반영(완료) | 튜닝된 임계값 | W5 | apps/api/src/routing |
 | 검수 우선순위 | 0 고정 | 심각도, 금액, 대기 시간 가중 합산 | W6 | apps/api/src/pipeline/pipeline.service.ts |
 
 ### 7.7 통합 확인

@@ -44,6 +44,9 @@ export const envSchema = z.object({
   MOCK_ERROR_RATE_MISCLASSIFY: rateSchema,
   // settings.confidence_threshold가 없을 때 쓰는 문서 신뢰도 임계값
   CONFIDENCE_THRESHOLD_DEFAULT: z.coerce.number().min(0).max(1).default(0.8),
+  // R-04 청구 기한(년)과 R-05 자동 승인 한도(원), SPEC 4.1 가안
+  RULE_CLAIM_DEADLINE_YEARS: z.coerce.number().int().positive().default(3),
+  RULE_AUTO_APPROVE_LIMIT_KRW: z.coerce.number().int().positive().default(1_000_000),
 }).refine((env) => env.MOCK_LLM || Boolean(env.ANTHROPIC_API_KEY), {
   message: 'MOCK_LLM=false이면 ANTHROPIC_API_KEY 필요',
   path: ['ANTHROPIC_API_KEY'],

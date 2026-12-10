@@ -1,27 +1,28 @@
-import type { ClaimForm, ItemizedBill } from '@proofgate/schema';
+import { type ClaimRuleInput, evidenceOf, notApplicable, pickDocument, type RuleCheck, targetsOf } from './rule-types';
 
-// 실행 중인 검증 규칙 목록, SPEC 7.5
-export const ACTIVE_RULES = ['R-01'] as const;
-export type ActiveRuleId = (typeof ACTIVE_RULES)[number];
-
-export interface RuleCheck {
-  ruleId: ActiveRuleId;
-  // 필요한 서류나 값이 없어 판정하지 못하면 false, 이때 passed는 true
-  applicable: boolean;
-  passed: boolean;
-  detail: { itemsSum: number | null; claimAmount: number | null };
-}
-
-// R-01 세부내역서 항목 합계와 청구서 청구 금액 일치
-export function checkTotalMatch(claimForm: ClaimForm | undefined, bill: ItemizedBill | undefined): RuleCheck {
-  const claimAmount = claimForm?.claimAmount ?? null;
-  const amounts = bill?.items?.map((item) => item.amount) ?? null;
+// R-01 세부내역서 항목 합계와 청구서 청구 금액 일치, total은 쓰지 않음
+export function checkTotalMatch(input: ClaimRuleInput): RuleCheck {
+  const targets = targetsOf(input.documents, ['CLAIM_FORM', 'ITEMIZED_BILL']);
+  const claim = pickDocument(input.documents, 'CLAIM_FORM');
+  const bill = pickDocument(input.documents, 'ITEMIZED_BILL');
+  const claimAmount = claim?.fields.claimAmount ?? null;
+  const amounts = bill?.fields.items?.map((item) => item.amount) ?? null;
   const itemsSum = amounts === null || amounts.some((amount) => amount === null)
     ? null
     : amounts.reduce<number>((sum, amount) => sum + (amount ?? 0), 0);
+  const detail = { itemsSum, claimAmount };
 
-  if (claimAmount === null || itemsSum === null) {
-    return { ruleId: 'R-01', applicable: false, passed: true, detail: { itemsSum, claimAmount } };
+  if (claim === undefined || bill === undefined || claimAmount === null || itemsSum === null) {
+    return notApplicable('R-01', targets, detail);
   }
-  return { ruleId: 'R-01', applicable: true, passed: itemsSum === claimAmount, detail: { itemsSum, claimAmount } };
+  const passed = itemsSum === claimAmount;
+  return {
+    ruleId: 'R-01',
+    applicable: true,
+    passed,
+    code: passed ? null : 'TOTAL_MISMATCH',
+    evidence: [evidenceOf(bill, 'items', itemsSum), evidenceOf(claim, 'claimAmount', claimAmount)],
+    targets,
+    detail,
+  };
 }

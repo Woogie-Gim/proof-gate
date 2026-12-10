@@ -1,12 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
-  type ClaimForm,
   documentSchemas,
   documentTypeSchema,
   type ExtractedDocument,
   extractedDocumentSchema,
-  type ItemizedBill,
 } from '@proofgate/schema';
 import { UnrecoverableError } from 'bullmq';
 import { z } from 'zod';
@@ -24,7 +22,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PipelineQueueService } from '../queue/pipeline-queue.service';
 import { classifyOutcome } from '../routing/classify-outcome';
 import { decideRoute } from '../routing/decide-route';
-import { checkTotalMatch } from '../rules/r01-total-match';
+import { REQUIRED_TYPES } from '../rules/r02-required-documents';
+import { checksForDocument, evaluateClaim, violationsOf } from '../rules/rule-engine';
+import { RULE_IDS, type RuleConfig, type RuleDocument } from '../rules/rule-types';
 import { storageKey } from '../storage/storage-key';
 import { StorageService } from '../storage/storage.service';
 import { validationTargets } from './claim-readiness';
@@ -57,11 +57,22 @@ export const extractResultSchema = z.object({
   schemaInvalid: z.boolean(),
 });
 
+const evidenceSchema = z.object({
+  documentId: z.string(),
+  claimId: z.string().optional(),
+  type: documentTypeSchema.nullable(),
+  field: z.string(),
+  value: z.union([z.string(), z.number(), z.null()]),
+});
+
 const ruleCheckSchema = z.object({
-  ruleId: z.literal('R-01'),
+  ruleId: z.enum(RULE_IDS),
   applicable: z.boolean(),
   passed: z.boolean(),
-  detail: z.object({ itemsSum: z.number().nullable(), claimAmount: z.number().nullable() }),
+  code: z.string().nullable(),
+  evidence: z.array(evidenceSchema),
+  targets: z.array(z.string()),
+  detail: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(z.string())])),
 });
 
 export const validateResultSchema = z.object({ violations: z.array(z.string()), checks: z.array(ruleCheckSchema) });
@@ -216,30 +227,53 @@ export class PipelineService {
     }
   }
 
-  // claim 문서들의 추출값으로 실행 중인 규칙 판정, R-01은 청구서와 세부내역서에 기록
+  // claim 문서 추출값과 앞선 claim 문서로 규칙 엔진 판정, 이 문서가 기록 대상인 결과만 저장
   private async validate(doc: Document): Promise<void> {
     await this.runner.run(this.target(doc), 'VALIDATE', validateResultSchema, async () => {
-      // 분류 실패 문서는 추출 결과가 없으므로 유형이 정해진 문서만으로 판정
-      const siblings = await this.prisma.document.findMany({ where: { claimId: doc.claimId, type: { not: null } } });
-      const results = await Promise.all(siblings.map((sibling) => this.extractResultOf(sibling.fileHash)));
-      const fieldsList = results.map((result) => result.fields);
-      const claimForm = fieldsList.find((fields): fields is ClaimForm => fields?.type === 'CLAIM_FORM');
-      const bill = fieldsList.find((fields): fields is ItemizedBill => fields?.type === 'ITEMIZED_BILL');
+      const siblings = await this.prisma.document.findMany({ where: { claimId: doc.claimId }, orderBy: { createdAt: 'asc' } });
+      const documents = await Promise.all(siblings.map((sibling) => this.ruleDocument(sibling)));
+      const checks = checksForDocument(evaluateClaim({ documents, priorDocuments: await this.priorDocuments(doc.claimId, siblings) }, this.ruleConfig()), doc.id);
 
-      const own = await this.extractResultOf(doc.fileHash);
-      const checks = own.type === 'CLAIM_FORM' || own.type === 'ITEMIZED_BILL' ? [checkTotalMatch(claimForm, bill)] : [];
       for (const check of checks) {
-        const data = { passed: check.passed, detail: { applicable: check.applicable, ...check.detail } };
+        const data = { passed: check.passed, detail: { applicable: check.applicable, code: check.code, evidence: check.evidence, ...check.detail } };
         await this.prisma.validation.upsert({
           where: { documentId_ruleId: { documentId: doc.id, ruleId: check.ruleId } },
           create: { documentId: doc.id, ruleId: check.ruleId, ...data },
           update: data,
         });
       }
-      return { violations: checks.filter((check) => check.applicable && !check.passed).map((check) => check.ruleId), checks };
+      return { violations: violationsOf(checks), checks };
     });
     await this.advance(doc, 'VALIDATED');
     await this.queue.enqueue(doc.id, 'ROUTE');
+  }
+
+  // 규칙 입력 문서, 분류 실패 문서는 유형과 값 없이 넣어 R-02가 분류 실패 수를 셈
+  private async ruleDocument(doc: Document, requireExtract = true): Promise<RuleDocument> {
+    const base = { documentId: doc.id, claimId: doc.claimId, fileHash: doc.fileHash, type: doc.type };
+    if (doc.type === null) return { ...base, fields: null };
+    const result = requireExtract ? await this.extractResultOf(doc.fileHash) : await this.extractResultIfDone(doc.fileHash);
+    return { ...base, fields: result?.fields ?? null };
+  }
+
+  // R-03 비교 대상, 이 claim보다 먼저 만들어진 claim의 같은 파일 문서와 핵심 키 유형 문서
+  private async priorDocuments(claimId: string, siblings: readonly Document[]): Promise<RuleDocument[]> {
+    const claim = await this.prisma.claim.findUniqueOrThrow({ where: { id: claimId } });
+    const priors = await this.prisma.document.findMany({
+      where: {
+        claim: { createdAt: { lt: claim.createdAt } },
+        OR: [{ fileHash: { in: siblings.map((sibling) => sibling.fileHash) } }, { type: { in: [...REQUIRED_TYPES] } }],
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    return Promise.all(priors.map((prior) => this.ruleDocument(prior, false)));
+  }
+
+  private ruleConfig(): RuleConfig {
+    return {
+      claimDeadlineYears: this.config.get('RULE_CLAIM_DEADLINE_YEARS', { infer: true }),
+      autoApproveLimit: this.config.get('RULE_AUTO_APPROVE_LIMIT_KRW', { infer: true }),
+    };
   }
 
   // 위반, 스키마 위반, null, 신뢰도로 분기하고 검수 대상이면 검수 작업 생성
@@ -298,6 +332,14 @@ export class PipelineService {
       throw new Error(`EXTRACT 미완료: ${fileHash}`);
     }
     return extractResultSchema.parse(row.result);
+  }
+
+  // 앞선 claim 문서용, EXTRACT가 끝나지 않았으면 null
+  private async extractResultIfDone(fileHash: string): Promise<ExtractResult | null> {
+    const contentHash = contentKey('EXTRACT', fileHash, this.stepModel('EXTRACT'));
+    if (contentHash === null) return null;
+    const row = await this.prisma.pipelineStep.findUnique({ where: { contentHash_step: { contentHash, step: 'EXTRACT' } } });
+    return row?.status === 'SUCCEEDED' ? extractResultSchema.parse(row.result) : null;
   }
 
   private async documentStepResult<S extends z.ZodType>(documentId: string, step: PipelineStepName, schema: S): Promise<z.output<S>> {
