@@ -1,0 +1,371 @@
+import { type ChildProcess, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import {
+  buildReport,
+  type ClaimSetLabel,
+  computeMetrics,
+  datasetManifestSchema,
+  type EvalCase,
+  type EvalReport,
+  renderMarkdown,
+  type ReportMeta,
+} from '@proofgate/eval';
+import { documentTypeSchema } from '@proofgate/schema';
+import { config } from 'dotenv';
+import { z } from 'zod';
+import { type Env, envSchema } from '../src/config/env';
+import { createClaudeProvider } from '../src/llm/claude-provider.factory';
+import { roundUsd } from '../src/llm/cost';
+import { type InjectionConfig, NO_INJECTION, planInjections } from '../src/llm/error-injection';
+import { PrismaLlmCallStore } from '../src/llm/llm-call-ledger';
+import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
+import { MockLlmProvider } from '../src/llm/mock-llm.provider';
+import type { StepModel } from '../src/pipeline/content-key';
+import { CONFIDENCE_THRESHOLD_KEY } from '../src/pipeline/pipeline.service';
+import {
+  EVAL_OUT,
+  type FlowContext,
+  REPO_ROOT,
+  type SetInput,
+  adoptedExtract,
+  assertBuilt,
+  closeFlowContext,
+  collect,
+  createFlowContext,
+  estimateRunCost,
+  loadSetFiles,
+  printEstimate,
+  readLabel,
+  readRenderedSetIds,
+  resetPipeline,
+  startProcess,
+  upload,
+  usd,
+  waitForApi,
+  waitForFinal,
+} from './flow-support';
+
+// 평가 실행, 렌더 PNG를 파이프라인에 올려 최종 분기와 채택 값을 모으고 SPEC 6.5 지표 리포트 저장
+// 로컬 Postgres, Redis, SeaweedFS와 렌더 결과가 필요하고 파이프라인 테이블을 비우므로 pnpm run check와 CI에는 넣지 않음
+// 예: pnpm --filter api eval:run -- --docs
+//     pnpm --filter api eval:run -- --mode real --levels 1 --per-scenario 1 --limit 2 --dry-run
+
+config({ path: ['../../.env', '.env'], quiet: true });
+
+const { values } = parseArgs({
+  options: {
+    mode: { type: 'string', default: 'mock' },
+    levels: { type: 'string' },
+    sets: { type: 'string' },
+    'per-scenario': { type: 'string' },
+    limit: { type: 'string' },
+    rate: { type: 'string', default: '0.15' },
+    seed: { type: 'string', default: '42' },
+    port: { type: 'string', default: '3103' },
+    timeout: { type: 'string', default: '600' },
+    docs: { type: 'boolean', default: false },
+    'dry-run': { type: 'boolean', default: false },
+  },
+});
+
+const MODE = z.enum(['mock', 'real']).parse(values.mode);
+const LEVELS = z.array(z.coerce.number().int().min(1).max(3)).min(1).parse((values.levels ?? (MODE === 'mock' ? '1,2,3' : '1')).split(','));
+const PER_SCENARIO = values['per-scenario'] === undefined ? (MODE === 'real' ? 1 : undefined) : z.coerce.number().int().positive().parse(values['per-scenario']);
+const LIMIT = values.limit === undefined ? (MODE === 'real' ? 2 : undefined) : z.coerce.number().int().positive().parse(values.limit);
+const PORT = Number(values.port);
+const TIMEOUT_MS = Number(values.timeout) * 1000;
+const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
+const routeSchema = z.enum(['AUTO_APPROVED', 'NEEDS_REVIEW']);
+
+interface EvalRun {
+  key: 'none' | 'injected' | 'real';
+  name: string;
+  // 모의 모드 주입 설정, 실모델은 null
+  injection: InjectionConfig | null;
+  childEnv: NodeJS.ProcessEnv;
+}
+
+interface Selection {
+  labels: ClaimSetLabel[];
+  // R-03 원 세트처럼 먼저 올리지만 지표에서 빼는 세트
+  auxiliary: Set<string>;
+}
+
+function printSetupGuide(): void {
+  console.log(`ANTHROPIC_API_KEY가 설정되어 있지 않아 실모델 평가를 실행하지 않습니다.
+
+1. 저장소 루트 .env에 ANTHROPIC_API_KEY=<발급한 키> 를 추가합니다. .env는 gitignore 대상이며 키를 커밋하지 않습니다.
+2. pnpm --filter api eval:run -- --mode real --dry-run 으로 예상 최대 비용을 먼저 확인합니다.
+비용 상한: LLM_MONTHLY_BUDGET_USD(월), EVAL_RUN_BUDGET_USD(이번 실행 상한)`);
+}
+
+// --sets, --per-scenario, --limit 순으로 대상 세트를 고르고 R-03 원 세트를 보조로 추가
+function selectSets(all: ClaimSetLabel[]): Selection {
+  let picked = all;
+  if (values.sets !== undefined) {
+    const requested = values.sets.split(',').map((id) => id.trim());
+    const unknown = requested.filter((id) => !all.some((label) => label.setId === id));
+    if (unknown.length > 0) throw new Error(`렌더 결과에 없는 세트: ${unknown.join(', ')}`);
+    picked = all.filter((label) => requested.includes(label.setId));
+  } else if (PER_SCENARIO !== undefined) {
+    const counts = new Map<string, number>();
+    picked = all.filter((label) => {
+      const count = counts.get(label.scenario) ?? 0;
+      counts.set(label.scenario, count + 1);
+      return count < PER_SCENARIO;
+    });
+  }
+  if (LIMIT !== undefined) picked = picked.slice(0, LIMIT);
+
+  const auxiliary = new Set<string>();
+  const labels = [...picked];
+  for (const label of picked) {
+    const original = all.find((candidate) => candidate.setId === label.expected.duplicateOf);
+    if (original !== undefined && !labels.includes(original)) {
+      labels.push(original);
+      auxiliary.add(original.setId);
+    }
+  }
+  labels.sort((a, b) => a.setId.localeCompare(b.setId));
+  return { labels, auxiliary };
+}
+
+// 같은 포트를 다음 단계에서 다시 쓰므로 종료까지 대기
+async function stopProcess(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((done) => {
+    child.once('exit', () => done());
+    child.kill();
+  });
+}
+
+// 한 단계 실행: 초기화, 기동, R-03 외 세트와 R-03 세트 순서로 업로드, 분기 대기, 결과 수집
+async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepModel: StepModel, auxiliary: Set<string>): Promise<EvalCase[]> {
+  await resetPipeline(ctx);
+  const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(PORT), ...run.childEnv };
+  const api = startProcess('main.js', env);
+  const worker = startProcess('worker.js', env);
+  try {
+    await waitForApi(ctx);
+    const started = Date.now();
+    const claimIdOf = new Map<SetInput, string>();
+    for (const phase of [sets.filter((set) => set.label.scenario !== 'R-03'), sets.filter((set) => set.label.scenario === 'R-03')]) {
+      const ids: string[] = [];
+      for (const set of phase) {
+        const claimId = await upload(ctx, set);
+        claimIdOf.set(set, claimId);
+        ids.push(claimId);
+      }
+      await waitForFinal(ctx, ids, TIMEOUT_MS);
+    }
+    const level = sets[0]?.level ?? 0;
+    console.log(`  L${level}: ${sets.length}세트, 문서 ${sets.reduce((sum, set) => sum + set.files.length, 0)}건 분기 완료 (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+
+    const cases: EvalCase[] = [];
+    for (const set of sets.filter((s) => !auxiliary.has(s.label.setId))) {
+      const outcome = await collect(ctx, set, claimIdOf.get(set) ?? '');
+      const documents = [];
+      for (const doc of outcome.documents) {
+        const predictedType = documentTypeSchema.safeParse(doc.type).data ?? null;
+        const extract = predictedType === null ? null : await adoptedExtract(ctx, doc.fileHash, stepModel);
+        documents.push({
+          docId: doc.docId,
+          predictedType,
+          fields: extract?.fields ?? null,
+          reasons: doc.reasons,
+          injected: run.injection === null ? [] : planInjections(run.injection, doc.fileHash),
+        });
+      }
+      cases.push({ setId: set.label.setId, level: set.level, label: set.label, route: routeSchema.parse(outcome.status), documents });
+    }
+    return cases;
+  } finally {
+    await stopProcess(api);
+    await stopProcess(worker);
+  }
+}
+
+function gitCommit(): string | null {
+  try {
+    const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
+    const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim() !== '';
+    return dirty ? `${head} (커밋 안 된 변경 있음)` : head;
+  } catch {
+    return null;
+  }
+}
+
+async function confidenceThreshold(ctx: FlowContext, env: Env): Promise<number> {
+  const setting = await ctx.prisma.setting.findUnique({ where: { key: CONFIDENCE_THRESHOLD_KEY } });
+  return z.number().safeParse(setting?.value).data ?? env.CONFIDENCE_THRESHOLD_DEFAULT;
+}
+
+async function saveReport(report: EvalReport, run: EvalRun): Promise<void> {
+  const markdown = renderMarkdown(report);
+  const dir = join(EVAL_OUT, 'eval');
+  await mkdir(dir, { recursive: true });
+  const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${run.key}`);
+  await writeFile(`${base}.json`, `${JSON.stringify(report, null, 2)}\n`);
+  await writeFile(`${base}.md`, markdown);
+  console.log(`  리포트 저장: ${base}.json, .md`);
+  if (values.docs) {
+    const docsDir = join(REPO_ROOT, 'docs/eval');
+    await mkdir(docsDir, { recursive: true });
+    const docsPath = join(docsDir, `${MODE}-${run.key}.md`);
+    await writeFile(docsPath, markdown);
+    console.log(`  커밋용 요약: ${docsPath}`);
+  }
+}
+
+function printSummary(report: EvalReport): void {
+  const columns = [{ label: '전체', ...report.metrics.overall }, ...report.metrics.byLevel.map((l) => ({ label: `L${l.level}`, ...l }))];
+  console.table(Object.fromEntries(columns.map((c) => [c.label, {
+    claim: c.claims.claims,
+    자동처리율: c.claims.autoProcessing.display,
+    오류탐지율: c.claims.errorDetection.display,
+    오탐률: c.claims.falsePositive.display,
+    자동승인오류율: c.claims.autoApproveError.display,
+    필드정확도: c.fields.accuracy.display,
+  }])));
+}
+
+async function main(): Promise<void> {
+  if (MODE === 'real' && !process.env.ANTHROPIC_API_KEY) {
+    printSetupGuide();
+    return;
+  }
+  assertBuilt();
+  const env = envSchema.parse({ ...process.env, MOCK_LLM: MODE === 'real' ? 'false' : 'true' });
+  const manifestPath = join(EVAL_OUT, 'manifest.json');
+  if (!existsSync(manifestPath)) throw new Error('라벨 manifest 없음, pnpm --filter eval generate -- --seed 42 먼저 실행');
+  const manifest = datasetManifestSchema.parse(JSON.parse(await readFile(manifestPath, 'utf8')));
+
+  const ctx = createFlowContext(PORT, 'eval:run');
+  try {
+    const allLabels = await Promise.all((await readRenderedSetIds()).map(readLabel));
+    const { labels, auxiliary } = selectSets(allLabels);
+    const setsByLevel = new Map<number, SetInput[]>();
+    for (const level of LEVELS) {
+      setsByLevel.set(level, await Promise.all(labels.map((label) => loadSetFiles(label, level))));
+    }
+    const allSets = [...setsByLevel.values()].flat();
+    console.log(`모드 ${MODE}, 세트 ${labels.length - auxiliary.size} (+보조 ${auxiliary.size}), 단계 ${LEVELS.map((l) => `L${l}`).join(', ')}`);
+
+    let runs: EvalRun[];
+    let stepModel: StepModel;
+    let model: ReportMeta['model'];
+    let estimateMaxUsd: number | null = null;
+    if (MODE === 'mock') {
+      // 전 단계 PNG 해시로 픽스처 인덱스 작성, 모의 제공자는 해시로 정답을 찾음
+      const index: MockFixtureIndex = {};
+      for (const set of allSets) {
+        for (const file of set.files) index[file.fileHash] = { setId: set.label.setId, docId: file.docId, fields: file.fields };
+      }
+      await writeFile(FIXTURES_PATH, `${JSON.stringify(index)}\n`);
+      const mock = new MockLlmProvider({}, NO_INJECTION);
+      stepModel = { model: mock.model, promptVersion: mock.promptVersions.extract };
+      model = { id: mock.model, promptVersions: mock.promptVersions };
+      const rate = z.coerce.number().min(0).max(1).parse(values.rate);
+      const injected: InjectionConfig = {
+        seed: Number(values.seed),
+        rates: { valueChange: rate, nullField: rate, formatViolation: rate, runMismatch: rate, misclassify: rate },
+      };
+      const mockRun = (key: EvalRun['key'], name: string, cfg: InjectionConfig): EvalRun => ({
+        key,
+        name,
+        injection: cfg,
+        childEnv: {
+          MOCK_LLM: 'true',
+          MOCK_FIXTURES_PATH: FIXTURES_PATH,
+          MOCK_ERROR_SEED: String(cfg.seed),
+          MOCK_ERROR_RATE_VALUE_CHANGE: String(cfg.rates.valueChange),
+          MOCK_ERROR_RATE_NULL_FIELD: String(cfg.rates.nullField),
+          MOCK_ERROR_RATE_FORMAT: String(cfg.rates.formatViolation),
+          MOCK_ERROR_RATE_RUN_MISMATCH: String(cfg.rates.runMismatch),
+          MOCK_ERROR_RATE_MISCLASSIFY: String(cfg.rates.misclassify),
+        },
+      });
+      runs = [mockRun('none', '주입 없음', NO_INJECTION), mockRun('injected', '주입 있음', injected)];
+    } else {
+      const store = new PrismaLlmCallStore(ctx.prisma);
+      const provider = createClaudeProvider(env, store);
+      stepModel = { model: provider.model, promptVersion: provider.promptVersions.extract };
+      model = { id: provider.model, promptVersions: provider.promptVersions };
+      const estimate = await estimateRunCost(provider, store, env, allSets);
+      estimateMaxUsd = estimate.estimateTotal;
+      console.log(`모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}`);
+      printEstimate(estimate, env);
+      if (estimate.estimateTotal > estimate.limit) {
+        console.log(`예상 최대 비용 ${usd(estimate.estimateTotal)}이 허용 한도 ${usd(estimate.limit)}를 넘어 실행하지 않습니다. --levels, --sets, --per-scenario, --limit으로 대상을 줄이거나 상한을 조정하세요.`);
+        process.exitCode = 1;
+        return;
+      }
+      if (values['dry-run']) {
+        console.log('--dry-run: 예상 비용만 확인하고 실행하지 않습니다.');
+        return;
+      }
+      // 워커의 월 상한을 이번 달 누적 + 허용 한도로 낮춰 실행 중에도 이번 실행 한도를 넘지 않게 함
+      runs = [{
+        key: 'real',
+        name: '실모델',
+        injection: null,
+        childEnv: { MOCK_LLM: 'false', LLM_MONTHLY_BUDGET_USD: String(roundUsd(estimate.monthSpent + estimate.limit)) },
+      }];
+    }
+
+    for (const run of runs) {
+      console.log(`\n=== ${run.name} ===`);
+      const runStarted = new Date();
+      const cases: EvalCase[] = [];
+      for (const level of LEVELS) {
+        cases.push(...(await runLevel(ctx, run, setsByLevel.get(level) ?? [], stepModel, auxiliary)));
+      }
+      const calls = await ctx.prisma.llmCall.findMany({ where: { createdAt: { gte: runStarted } }, select: { costUsd: true } });
+      const notes = MODE === 'mock'
+        ? ['모의 제공자는 열화 단계와 무관하게 정답을 돌려주므로 단계별 차이는 파일 해시에 따른 주입 결정에서만 생깁니다.']
+        : ['실모델 실행이며 오류 주입은 없습니다.'];
+      if (run.injection !== null && run.injection !== NO_INJECTION) {
+        notes.push('주입 비율은 문서마다 종류별 독립 확률이며, 형식 위반은 한 회차의 두 시도가 모두 실패한 경우만 주입으로 셉니다.');
+      }
+      const meta: ReportMeta = {
+        title: `평가 리포트 (${MODE === 'mock' ? '모의' : '실모델'}, ${run.name})`,
+        mode: MODE,
+        injection: {
+          name: run.name,
+          seed: run.injection === null || run.injection === NO_INJECTION ? null : run.injection.seed,
+          rates: run.injection === null || run.injection === NO_INJECTION ? {} : run.injection.rates,
+        },
+        generatedAt: new Date().toISOString(),
+        gitCommit: gitCommit(),
+        dataset: {
+          seed: manifest.config.seed,
+          referenceDate: manifest.config.referenceDate,
+          scenarioCounts: manifest.scenarioCounts,
+          evaluatedSets: labels.length - auxiliary.size,
+          claims: cases.length,
+          documents: cases.reduce((sum, c) => sum + c.documents.length, 0),
+          levels: LEVELS,
+          auxiliarySets: [...auxiliary],
+        },
+        model,
+        rules: { claimDeadlineYears: env.RULE_CLAIM_DEADLINE_YEARS, autoApproveLimit: env.RULE_AUTO_APPROVE_LIMIT_KRW },
+        confidenceThreshold: await confidenceThreshold(ctx, env),
+        cost: { estimateMaxUsd, actualUsd: roundUsd(calls.reduce((sum, call) => sum + Number(call.costUsd.toString()), 0)), llmCalls: calls.length },
+        notes,
+      };
+      const report = buildReport(meta, computeMetrics(cases));
+      printSummary(report);
+      await saveReport(report, run);
+    }
+  } finally {
+    await closeFlowContext(ctx);
+  }
+}
+
+main().catch((error: unknown) => {
+  console.error(error);
+  process.exitCode = 1;
+});

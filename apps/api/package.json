@@ -17,7 +17,8 @@
     "s3:check": "tsx scripts/s3-check.ts",
     "flow:check": "nest build && tsx scripts/flow-check.ts",
     "eval:real": "tsx scripts/eval-real.ts",
-    "flow:real": "nest build && tsx scripts/flow-real.ts"
+    "flow:real": "nest build && tsx scripts/flow-real.ts",
+    "eval:run": "nest build && tsx scripts/eval-run.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
