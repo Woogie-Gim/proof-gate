@@ -9,7 +9,7 @@
 | worker (NestJS, worker.ts) | BullMQ 잡 소비, 파이프라인 단계 실행 |
 | PostgreSQL | 문서, 추출 결과, 검증 결과, 검수 작업, 결정, 감사 로그, 평가 실행 |
 | Redis | BullMQ 큐 |
-| S3 | 원본과 마스킹본 보관 (로컬은 SeaweedFS S3 게이트웨이, 포트 8333) |
+| S3 | 원본과 마스킹본 보관 (로컬은 SeaweedFS S3 게이트웨이, 컨테이너 8333을 호스트 `S3_HOST_PORT` 기본 18333으로 공개) |
 | Claude API | 분류, 추출, 불일치 필드 판정 |
 | MCP 서버 | 모의 ERP 도구(`erp.post_entry` 등) 노출 |
 

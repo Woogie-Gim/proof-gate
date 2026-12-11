@@ -9,7 +9,7 @@ export const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3001),
   DATABASE_URL: z.url(),
   REDIS_URL: z.url(),
-  // 스킴 누락(localhost:8333)을 기동 시점에 거부하도록 http, https만 허용
+  // 스킴 누락(localhost:18333)을 기동 시점에 거부하도록 http, https만 허용
   S3_ENDPOINT: z.url({ protocol: /^https?$/ }),
   S3_REGION: z.string().min(1).default('us-east-1'),
   // 로컬 SeaweedFS는 endpoint/bucket/key 경로 방식, 프로덕션 S3는 false

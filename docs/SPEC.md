@@ -434,7 +434,7 @@ seed 42, L2 PNG, 시나리오별 2세트(16세트, 문서 62건)와 R-03 원 세
 | 키 노출 | 실행 출력에 `sk-ant` 0건 |
 
 - 실행 시점의 VALIDATE는 R-01만 판정했습니다. 재업로드가 AUTO_APPROVED인 것도 이 때문이며, R-03 구현 뒤에는 같은 파일 재업로드가 R-03(SAME_FILE)으로 검수 큐에 갑니다(4.1).
-- 로컬 환경에서 Windows가 8333 포트를 예약 범위로 잡아 SeaweedFS를 호스트 포트 18333으로 띄우고 `S3_ENDPOINT`만 바꿔 실행했습니다. 저장소 설정은 그대로입니다.
+- 실행 당시 Windows가 8333 포트를 예약 범위로 잡아 SeaweedFS를 호스트 포트 18333으로 띄우고 `S3_ENDPOINT`만 바꿔 실행했습니다. 이후 저장소 기본값을 바꿔 docker compose는 `S3_HOST_PORT`(기본 18333)로 호스트 포트를 열고 `.env.example`의 `S3_ENDPOINT`도 18333을 가리킵니다.
 
 ## 8. 화면
 

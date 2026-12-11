@@ -21,7 +21,7 @@ docs            설계 문서
 
 ```bash
 pnpm install              # 의존성 설치
-docker compose up -d      # Postgres, Redis, SeaweedFS(S3 8333) 기동과 버킷 생성
+docker compose up -d      # Postgres, Redis, SeaweedFS(S3 호스트 포트 S3_HOST_PORT, 기본 18333) 기동과 버킷 생성
 pnpm --filter api dev     # API 개발 서버
 pnpm --filter web dev     # 웹 개발 서버
 pnpm --filter eval run    # 평가 실행 (기본은 모의 응답)

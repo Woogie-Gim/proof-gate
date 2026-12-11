@@ -20,7 +20,9 @@ function required(name: string): string {
   return value;
 }
 
-const endpoint = required('S3_ENDPOINT');
+// S3_ENDPOINT가 없으면 docker compose 기본 호스트 포트로 로컬 엔드포인트 구성
+const endpoint = process.env.S3_ENDPOINT || `http://localhost:${process.env.S3_HOST_PORT || '18333'}`;
+console.log(`엔드포인트 ${endpoint}${process.env.S3_ENDPOINT ? '' : ' (S3_ENDPOINT 없음, 기본값 사용)'}`);
 const bucket = required('S3_BUCKET');
 
 const client = new S3Client({
