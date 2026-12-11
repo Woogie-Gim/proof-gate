@@ -13,12 +13,15 @@ import {
   closeFlowContext,
   collect,
   createFlowContext,
+  estimateRunCost,
   loadSetFiles,
+  printEstimate,
   readLabel,
   reasonsOf,
   resetPipeline,
   startProcess,
   upload,
+  usd,
   waitForApi,
   waitForFinal,
 } from './flow-support';
@@ -38,18 +41,12 @@ const { values } = parseArgs({
   },
 });
 
-// 문서 1건 최대 호출 수: 분류 2시도 + 추출 2회차 x 2시도 (API 오류 재시도는 응답이 없어 비용 0)
-const MAX_CALLS_PER_DOC = { classify: 2, extract: 4 };
 const TIMEOUT_MS = Number(values.timeout) * 1000;
 
 const failures: string[] = [];
 function check(ok: boolean, message: string): void {
   console.log(`${ok ? '통과' : '실패'}  ${message}`);
   if (!ok) failures.push(message);
-}
-
-function usd(value: number): string {
-  return `$${roundUsd(value).toFixed(6)}`;
 }
 
 function printSetupGuide(): void {
@@ -91,30 +88,12 @@ async function main(): Promise<void> {
     const store = new PrismaLlmCallStore(prisma);
     const provider = createClaudeProvider(env, store);
 
-    // 실행 전 예상 최대 비용, 모든 시도가 형식 위반으로 재시도되고 max_tokens를 다 쓴다고 가정
-    const estimates = [];
-    for (const set of sets) {
-      for (const file of set.files) {
-        const input = { fileHash: file.fileHash, bytes: file.bytes, mimeType: 'image/png' };
-        const classify = await provider.estimateMaxCostUsd(input, 'CLASSIFY');
-        const extract = await provider.estimateMaxCostUsd(input, 'EXTRACT', file.fields.type);
-        estimates.push({ doc: file.docId, level: `L${set.level}`, maxCost: classify * MAX_CALLS_PER_DOC.classify + extract * MAX_CALLS_PER_DOC.extract });
-      }
-    }
-    const estimateTotal = roundUsd(estimates.reduce((sum, row) => sum + row.maxCost, 0));
-    const monthSpent = await store.monthToDateCostUsd(new Date());
-    const limit = roundUsd(Math.min(env.EVAL_RUN_BUDGET_USD, env.LLM_MONTHLY_BUDGET_USD - monthSpent));
+    const estimate = await estimateRunCost(provider, store, env, sets);
+    const { estimateTotal, monthSpent, limit } = estimate;
 
     console.log(`\n모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}`);
-    console.log(`대상 claim ${sets.length}개, 문서 ${estimates.length}건 (${sets.map((set) => `${set.label.setId} ${set.label.scenario} L${set.level}`).join(', ')})`);
-    console.table(estimates.map((row) => ({ ...row, maxCost: usd(row.maxCost) })));
-    console.table([
-      { 항목: '예상 최대 비용', 값: usd(estimateTotal) },
-      { 항목: '이번 실행 상한 EVAL_RUN_BUDGET_USD', 값: usd(env.EVAL_RUN_BUDGET_USD) },
-      { 항목: '이번 달 누적 (llm_calls)', 값: usd(monthSpent) },
-      { 항목: '월 상한 LLM_MONTHLY_BUDGET_USD', 값: usd(env.LLM_MONTHLY_BUDGET_USD) },
-      { 항목: '이번 실행 허용 한도', 값: usd(limit) },
-    ]);
+    console.log(`대상 claim ${sets.length}개, 문서 ${estimate.rows.length}건 (${sets.map((set) => `${set.label.setId} ${set.label.scenario} L${set.level}`).join(', ')})`);
+    printEstimate(estimate, env);
     if (estimateTotal > limit) {
       console.log(`예상 최대 비용 ${usd(estimateTotal)}이 허용 한도 ${usd(limit)}를 넘어 실행하지 않습니다. --sets로 대상을 줄이거나 상한을 조정하세요.`);
       process.exitCode = 1;

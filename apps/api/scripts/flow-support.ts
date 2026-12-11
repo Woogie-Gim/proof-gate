@@ -6,7 +6,13 @@ import { type ClaimSetLabel, claimSetLabelSchema } from '@proofgate/eval';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Queue } from 'bullmq';
 import { z } from 'zod';
+import type { Env } from '../src/config/env';
 import { PrismaClient } from '../src/generated/prisma/client';
+import type { createClaudeProvider } from '../src/llm/claude-provider.factory';
+import { roundUsd } from '../src/llm/cost';
+import type { LlmCallStore } from '../src/llm/llm-call-ledger';
+import { contentKey, type StepModel } from '../src/pipeline/content-key';
+import { extractResultSchema } from '../src/pipeline/pipeline.service';
 import { PIPELINE_QUEUE } from '../src/queue/queue.constants';
 import { sha256Hex } from '../src/storage/storage-key';
 
@@ -186,4 +192,61 @@ export async function collect(ctx: FlowContext, set: SetInput, claimId: string):
 
 export function reasonsOf(outcome: SetOutcome): string {
   return [...new Set(outcome.documents.flatMap((doc) => doc.reasons))].join(',') || '-';
+}
+
+export type AdoptedExtract = z.infer<typeof extractResultSchema>;
+
+// 파이프라인과 같은 내용 키로 EXTRACT 결과 조회, 재사용된 문서도 같은 행을 읽음 (분류 실패면 null)
+export async function adoptedExtract(ctx: FlowContext, fileHash: string, model: StepModel): Promise<AdoptedExtract | null> {
+  const key = contentKey('EXTRACT', fileHash, model);
+  if (key === null) return null;
+  const row = await ctx.prisma.pipelineStep.findUnique({ where: { contentHash_step: { contentHash: key, step: 'EXTRACT' } } });
+  return row?.status === 'SUCCEEDED' ? extractResultSchema.parse(row.result) : null;
+}
+
+// 문서 1건 최대 호출 수: 분류 2시도 + 추출 2회차 x 2시도 (API 오류 재시도는 응답이 없어 비용 0)
+export const MAX_CALLS_PER_DOC = { classify: 2, extract: 4 };
+
+export interface RunEstimate {
+  rows: { doc: string; level: string; maxCost: number }[];
+  estimateTotal: number;
+  monthSpent: number;
+  limit: number;
+}
+
+export function usd(value: number): string {
+  return `$${roundUsd(value).toFixed(6)}`;
+}
+
+// 실행 전 예상 최대 비용과 이번 실행 허용 한도, 모든 시도가 형식 위반으로 재시도되고 max_tokens를 다 쓴다고 가정
+export async function estimateRunCost(
+  provider: ReturnType<typeof createClaudeProvider>,
+  store: LlmCallStore,
+  env: Env,
+  sets: readonly SetInput[],
+): Promise<RunEstimate> {
+  const rows: RunEstimate['rows'] = [];
+  for (const set of sets) {
+    for (const file of set.files) {
+      const input = { fileHash: file.fileHash, bytes: file.bytes, mimeType: 'image/png' };
+      const classify = await provider.estimateMaxCostUsd(input, 'CLASSIFY');
+      const extract = await provider.estimateMaxCostUsd(input, 'EXTRACT', file.fields.type);
+      rows.push({ doc: file.docId, level: `L${set.level}`, maxCost: classify * MAX_CALLS_PER_DOC.classify + extract * MAX_CALLS_PER_DOC.extract });
+    }
+  }
+  const estimateTotal = roundUsd(rows.reduce((sum, row) => sum + row.maxCost, 0));
+  const monthSpent = await store.monthToDateCostUsd(new Date());
+  const limit = roundUsd(Math.min(env.EVAL_RUN_BUDGET_USD, env.LLM_MONTHLY_BUDGET_USD - monthSpent));
+  return { rows, estimateTotal, monthSpent, limit };
+}
+
+export function printEstimate(estimate: RunEstimate, env: Env): void {
+  console.table(estimate.rows.map((row) => ({ ...row, maxCost: usd(row.maxCost) })));
+  console.table([
+    { 항목: '예상 최대 비용', 값: usd(estimate.estimateTotal) },
+    { 항목: '이번 실행 상한 EVAL_RUN_BUDGET_USD', 값: usd(env.EVAL_RUN_BUDGET_USD) },
+    { 항목: '이번 달 누적 (llm_calls)', 값: usd(estimate.monthSpent) },
+    { 항목: '월 상한 LLM_MONTHLY_BUDGET_USD', 값: usd(env.LLM_MONTHLY_BUDGET_USD) },
+    { 항목: '이번 실행 허용 한도', 값: usd(estimate.limit) },
+  ]);
 }
