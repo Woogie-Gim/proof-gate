@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { claimSetLabelSchema } from '@proofgate/eval';
+import { claimSetLabelSchema, compareFields, type FieldMatch } from '@proofgate/eval';
 import { documentSchemas, type DocumentType, documentTypeSchema, type ExtractedDocument } from '@proofgate/schema';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { config } from 'dotenv';
@@ -50,7 +50,7 @@ interface DocResult {
   predictedType: DocumentType | null;
   run1: ExtractedDocument | null;
   run2: ExtractedDocument | null;
-  fieldMatches: { field: string; expected: unknown; actual: unknown; ok: boolean }[];
+  fieldMatches: FieldMatch[];
   latencyMs: number;
 }
 
@@ -118,23 +118,6 @@ async function loadDocs(): Promise<EvalDoc[]> {
     }
   }
   return docs;
-}
-
-// 필드 비교, 문자열은 앞뒤 공백을 무시하고 배열(items)은 깊게 비교
-function sameValue(expected: unknown, actual: unknown): boolean {
-  if (typeof expected === 'string' && typeof actual === 'string') {
-    return expected.trim() === actual.trim();
-  }
-  return isDeepStrictEqual(expected, actual);
-}
-
-function compareFields(label: ExtractedDocument, actual: ExtractedDocument | null): DocResult['fieldMatches'] {
-  return Object.entries(label)
-    .filter(([field]) => field !== 'type')
-    .map(([field, expected]) => {
-      const value: unknown = actual !== null && actual.type === label.type ? (actual as Record<string, unknown>)[field] : undefined;
-      return { field, expected, actual: value ?? null, ok: sameValue(expected, value) };
-    });
 }
 
 function pct(ok: number, total: number): string {
