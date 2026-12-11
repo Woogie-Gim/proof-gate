@@ -1,0 +1,234 @@
+import type { ClaimForm, Receipt } from '@proofgate/schema';
+import { describe, expect, it } from 'vitest';
+import type { ClaimSetLabel, RuleId, Scenario } from '../label-schema.js';
+import { computeMetrics } from './compute.js';
+import { compareFields, sameValue } from './field-compare.js';
+import { NOT_APPLICABLE, ratio } from './ratio.js';
+import { buildReport, renderMarkdown, type ReportMeta } from './report.js';
+import type { EvalCase, EvalDocument, Route } from './types.js';
+
+// 청구서 4필드 + 영수증 4필드, claim당 8필드인 손계산용 입력
+
+const claimForm: ClaimForm = { type: 'CLAIM_FORM', claimant: '김하늘', claimDate: '2026-11-20', claimAmount: 48000, accountHolder: '김하늘' };
+const receipt: Receipt = { type: 'RECEIPT', hospital: '가온의원', treatmentDate: '2026-11-15', patientName: '김하늘', paidAmount: 48000 };
+
+function label(setId: string, scenario: Scenario): ClaimSetLabel {
+  const violations: RuleId[] = scenario === 'NORMAL' ? [] : [scenario];
+  return {
+    setId,
+    scenario,
+    variant: null,
+    documents: [
+      { docId: `${setId}-CLAIM_FORM`, fields: claimForm },
+      { docId: `${setId}-RECEIPT`, fields: receipt },
+    ],
+    expected: { violations, route: violations.length > 0 ? 'NEEDS_REVIEW' : 'AUTO_APPROVED', duplicateOf: null },
+  };
+}
+
+function evalCase(
+  setId: string,
+  scenario: Scenario,
+  route: Route,
+  level: number,
+  overrides: { claimForm?: Partial<EvalDocument>; receipt?: Partial<EvalDocument> } = {},
+): EvalCase {
+  return {
+    setId,
+    level,
+    label: label(setId, scenario),
+    route,
+    documents: [
+      { docId: `${setId}-CLAIM_FORM`, predictedType: 'CLAIM_FORM', fields: claimForm, reasons: [], injected: [], ...overrides.claimForm },
+      { docId: `${setId}-RECEIPT`, predictedType: 'RECEIPT', fields: receipt, reasons: [], injected: [], ...overrides.receipt },
+    ],
+  };
+}
+
+const cases: EvalCase[] = [
+  // A 정상, 자동 승인, 전 필드 일치
+  evalCase('set-0001', 'NORMAL', 'AUTO_APPROVED', 1),
+  // B 정상인데 검수 (오탐), 영수증 환자명 null
+  evalCase('set-0002', 'NORMAL', 'NEEDS_REVIEW', 1, { receipt: { fields: { ...receipt, patientName: null }, reasons: ['NULL_FIELD'] } }),
+  // C R-01 위반, 검수, 사유 R-01
+  evalCase('set-0003', 'R-01', 'NEEDS_REVIEW', 1, { claimForm: { reasons: ['R-01'] } }),
+  // D R-06 위반을 놓치고 자동 승인, 청구 금액도 오독 (둘 다 해당)
+  evalCase('set-0004', 'R-06', 'AUTO_APPROVED', 1, { claimForm: { fields: { ...claimForm, claimAmount: 84000 }, injected: ['valueChange'] } }),
+  // E 정상, 영수증을 청구서로 오분류한 채 자동 승인 (값 오독, 영수증 4필드 null)
+  evalCase('set-0005', 'NORMAL', 'AUTO_APPROVED', 2, { receipt: { predictedType: 'CLAIM_FORM', fields: claimForm, injected: ['misclassify'] } }),
+  // F R-05 위반, 검수지만 사유는 NULL_FIELD뿐 (분기 탐지 O, 사유 일치 X)
+  evalCase('set-0006', 'R-05', 'NEEDS_REVIEW', 2, { receipt: { reasons: ['NULL_FIELD'] } }),
+];
+
+describe('ratio', () => {
+  it('분모 0이면 rate null과 해당 없음', () => {
+    expect(ratio(0, 0)).toEqual({ numerator: 0, denominator: 0, rate: null, display: NOT_APPLICABLE });
+  });
+
+  it('소수 첫째 자리 백분율과 분수 표시', () => {
+    expect(ratio(1, 3).display).toBe('33.3% (1/3)');
+    expect(ratio(3, 3).rate).toBe(1);
+  });
+
+  it('분자가 분모보다 크거나 음수, 소수면 오류', () => {
+    expect(() => ratio(2, 1)).toThrow();
+    expect(() => ratio(-1, 1)).toThrow();
+    expect(() => ratio(0.5, 1)).toThrow();
+  });
+});
+
+describe('compareFields', () => {
+  it('문자열은 앞뒤 공백만 무시', () => {
+    expect(sameValue('가온의원', ' 가온의원 ')).toBe(true);
+    expect(sameValue('가온 의원', '가온의원')).toBe(false);
+  });
+
+  it('items 배열은 깊게 비교하고 항목 하나만 달라도 오답', () => {
+    const items = [{ name: '진찰료', amount: 18000 }, { name: '검사료', amount: 30000 }];
+    expect(sameValue(items, [{ name: '진찰료', amount: 18000 }, { name: '검사료', amount: 30000 }])).toBe(true);
+    expect(sameValue(items, [{ name: '진찰료', amount: 18000 }, { name: '검사료', amount: 3000 }])).toBe(false);
+  });
+
+  it('유형이 다른 채택 값이면 전 필드 오답이자 null', () => {
+    const matches = compareFields(receipt, claimForm);
+    expect(matches).toHaveLength(4);
+    expect(matches.every((m) => !m.ok && m.isNull && m.actual === null)).toBe(true);
+  });
+
+  it('채택 값이 없으면 전 필드 오답이자 null, null 응답도 오답', () => {
+    expect(compareFields(claimForm, null).every((m) => !m.ok && m.isNull)).toBe(true);
+    const partial = compareFields(claimForm, { ...claimForm, claimant: null });
+    expect(partial.filter((m) => !m.ok).map((m) => m.field)).toEqual(['claimant']);
+    expect(partial.filter((m) => m.isNull).map((m) => m.field)).toEqual(['claimant']);
+  });
+});
+
+describe('computeMetrics 손계산 6건', () => {
+  const metrics = computeMetrics(cases);
+  const { claims, fields } = metrics.overall;
+
+  it('자동 처리율 = 자동 승인 A, D, E / 전체 6', () => {
+    expect(claims.claims).toBe(6);
+    expect(claims.autoProcessing).toMatchObject({ numerator: 3, denominator: 6 });
+  });
+
+  it('오류 탐지율 = 위반 C, D, F 중 검수 C, F', () => {
+    expect(claims.errorDetection).toMatchObject({ numerator: 2, denominator: 3 });
+  });
+
+  it('정상 세트 오탐률 = 정상 A, B, E 중 검수 B', () => {
+    expect(claims.falsePositive).toMatchObject({ numerator: 1, denominator: 3 });
+  });
+
+  it('자동 승인 오류율 = 자동 승인 3건 중 D, E (D는 두 종류지만 1건)', () => {
+    expect(claims.autoApproveError).toMatchObject({ numerator: 2, denominator: 3 });
+    expect(claims.missedViolation).toMatchObject({ numerator: 1, denominator: 3 });
+    expect(claims.valueMisread).toMatchObject({ numerator: 2, denominator: 3 });
+    expect(claims.bothErrors).toMatchObject({ numerator: 1, denominator: 3 });
+  });
+
+  it('잘못된 자동 승인 목록에 종류, 틀린 필드, 주입 종류 기록', () => {
+    expect(metrics.autoApproveErrors.map((e) => [e.setId, e.kinds])).toEqual([
+      ['set-0004', ['MISSED_VIOLATION', 'VALUE_MISREAD']],
+      ['set-0005', ['VALUE_MISREAD']],
+    ]);
+    const [d, e] = metrics.autoApproveErrors;
+    expect(d?.misreads).toMatchObject([{ docId: 'set-0004-CLAIM_FORM', field: 'claimAmount', expected: 48000, actual: 84000, injected: ['valueChange'] }]);
+    expect(e?.misreads.map((m) => m.field)).toEqual(['hospital', 'treatmentDate', 'patientName', 'paidAmount']);
+  });
+
+  it('필드 정확도 = 48필드 중 오답 B 1, D 1, E 4를 뺀 42, null은 B 1 + E 4', () => {
+    expect(fields.accuracy).toMatchObject({ numerator: 42, denominator: 48 });
+    expect(fields.nullRate).toMatchObject({ numerator: 5, denominator: 48 });
+    expect(fields.classification).toMatchObject({ numerator: 11, denominator: 12 });
+  });
+
+  it('열화 단계별 집계', () => {
+    const [l1, l2] = metrics.byLevel;
+    expect(l1?.level).toBe(1);
+    expect(l1?.claims.autoProcessing).toMatchObject({ numerator: 2, denominator: 4 });
+    expect(l1?.claims.autoApproveError).toMatchObject({ numerator: 1, denominator: 2 });
+    expect(l1?.fields.accuracy).toMatchObject({ numerator: 30, denominator: 32 });
+    expect(l2?.claims.errorDetection).toMatchObject({ numerator: 1, denominator: 1 });
+    expect(l2?.claims.falsePositive).toMatchObject({ numerator: 0, denominator: 1 });
+    expect(l2?.fields.accuracy).toMatchObject({ numerator: 12, denominator: 16 });
+  });
+
+  it('문서 유형별 집계, 문서가 없는 유형은 해당 없음', () => {
+    const byType = Object.fromEntries(metrics.byDocumentType.map((t) => [t.type, t]));
+    expect(byType.CLAIM_FORM?.accuracy).toMatchObject({ numerator: 23, denominator: 24 });
+    expect(byType.RECEIPT?.accuracy).toMatchObject({ numerator: 19, denominator: 24 });
+    expect(byType.RECEIPT?.classification).toMatchObject({ numerator: 5, denominator: 6 });
+    expect(byType.ITEMIZED_BILL?.accuracy.display).toBe(NOT_APPLICABLE);
+  });
+
+  it('규칙별 분기 탐지와 사유 일치는 따로 셈', () => {
+    const byRule = Object.fromEntries(metrics.byRule.map((r) => [r.ruleId, r]));
+    expect(byRule['R-01']).toMatchObject({ routed: { numerator: 1, denominator: 1 }, reasonMatched: { numerator: 1, denominator: 1 } });
+    expect(byRule['R-05']).toMatchObject({ routed: { numerator: 1, denominator: 1 }, reasonMatched: { numerator: 0, denominator: 1 } });
+    expect(byRule['R-06']).toMatchObject({ routed: { numerator: 0, denominator: 1 }, reasonMatched: { numerator: 0, denominator: 1 } });
+    expect(byRule['R-02']?.routed.display).toBe(NOT_APPLICABLE);
+  });
+
+  it('처리 결과에 없는 라벨 문서는 분류와 필드 모두 오답', () => {
+    const missing = evalCase('set-0007', 'NORMAL', 'NEEDS_REVIEW', 1);
+    const result = computeMetrics([{ ...missing, documents: missing.documents.slice(0, 1) }]).overall.fields;
+    expect(result.accuracy).toMatchObject({ numerator: 4, denominator: 8 });
+    expect(result.nullRate).toMatchObject({ numerator: 4, denominator: 8 });
+    expect(result.classification).toMatchObject({ numerator: 1, denominator: 2 });
+  });
+});
+
+describe('분모 0 경계', () => {
+  it('빈 입력은 모든 비율이 해당 없음', () => {
+    const metrics = computeMetrics([]);
+    const { claims, fields } = metrics.overall;
+    for (const r of [claims.autoProcessing, claims.errorDetection, claims.falsePositive, claims.autoApproveError, fields.accuracy, fields.nullRate]) {
+      expect(r.rate).toBeNull();
+      expect(r.display).toBe(NOT_APPLICABLE);
+    }
+    expect(metrics.byLevel).toEqual([]);
+    expect(metrics.autoApproveErrors).toEqual([]);
+  });
+
+  it('자동 승인이 0건이면 자동 승인 오류율은 0%가 아니라 해당 없음', () => {
+    const claims = computeMetrics([cases[1], cases[2]].filter((c) => c !== undefined)).overall.claims;
+    expect(claims.autoProcessing.display).toBe('0.0% (0/2)');
+    expect(claims.autoApproveError.display).toBe(NOT_APPLICABLE);
+    expect(claims.missedViolation.display).toBe(NOT_APPLICABLE);
+  });
+
+  it('정상 세트가 없으면 오탐률 해당 없음, 위반 세트가 없으면 탐지율 해당 없음', () => {
+    expect(computeMetrics([cases[2]].filter((c) => c !== undefined)).overall.claims.falsePositive.display).toBe(NOT_APPLICABLE);
+    expect(computeMetrics([cases[0]].filter((c) => c !== undefined)).overall.claims.errorDetection.display).toBe(NOT_APPLICABLE);
+  });
+});
+
+describe('renderMarkdown', () => {
+  const meta: ReportMeta = {
+    title: '테스트 리포트',
+    mode: 'mock',
+    injection: { name: '주입 없음', seed: null, rates: {} },
+    generatedAt: '2026-12-11T00:00:00.000Z',
+    gitCommit: 'abc1234',
+    dataset: { seed: 42, referenceDate: '2026-11-30', scenarioCounts: { NORMAL: 1 }, evaluatedSets: 1, claims: 1, documents: 2, levels: [1], auxiliarySets: [] },
+    model: { id: 'mock', promptVersions: { classify: 'mock-v1', extract: 'mock-v1' } },
+    rules: { claimDeadlineYears: 3, autoApproveLimit: 1_000_000 },
+    confidenceThreshold: 0.8,
+    cost: { estimateMaxUsd: null, actualUsd: 0, llmCalls: 0 },
+    notes: [],
+  };
+
+  it('재현 정보와 해당 없음을 표시하고 NaN을 쓰지 않음', () => {
+    const markdown = renderMarkdown(buildReport(meta, computeMetrics([cases[1], cases[2]].filter((c) => c !== undefined))));
+    expect(markdown).toContain('| 생성 시드와 기준일 | 42, 2026-11-30 |');
+    expect(markdown).toContain('청구 기한 3년, 자동 승인 한도 1,000,000원');
+    expect(markdown).toContain(NOT_APPLICABLE);
+    expect(markdown).not.toContain('NaN');
+  });
+
+  it('잘못된 자동 승인 표에 틀린 필드와 주입 종류 표시', () => {
+    const markdown = renderMarkdown(buildReport(meta, computeMetrics(cases)));
+    expect(markdown).toContain('| set-0004 | L1 | R-06 | 위반 놓침, 값 오독 | CLAIM_FORM.claimAmount: 48000 → 84000 | valueChange |');
+  });
+});
