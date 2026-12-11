@@ -55,7 +55,10 @@ import {
 
 config({ path: ['../../.env', '.env'], quiet: true });
 
+// pnpm run이 넘기는 맨 앞 구분자 --는 무시
+const argv = process.argv.slice(2);
 const { values } = parseArgs({
+  args: argv[0] === '--' ? argv.slice(1) : argv,
   options: {
     mode: { type: 'string', default: 'mock' },
     levels: { type: 'string' },
@@ -191,7 +194,8 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
 function gitCommit(): string | null {
   try {
     const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
-    const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim() !== '';
+    // 추적 중인 파일의 변경만 확인, 새 리포트 같은 미추적 파일은 재현에 영향 없음
+    const dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim() !== '';
     return dirty ? `${head} (커밋 안 된 변경 있음)` : head;
   } catch {
     return null;
