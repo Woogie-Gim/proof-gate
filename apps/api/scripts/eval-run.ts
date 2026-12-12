@@ -192,11 +192,14 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
   }
 }
 
+const DOCS_EVAL_DIR = 'docs/eval';
+
 function gitCommit(): string | null {
   try {
     const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
-    // 추적 중인 파일의 변경만 확인, 새 리포트 같은 미추적 파일은 재현에 영향 없음
-    const dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim() !== '';
+    // 추적 중인 파일의 변경만 확인, --docs가 쓰는 docs/eval 리포트와 미추적 파일은 재현에 영향 없음
+    const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=no', '--', '.', `:(exclude)${DOCS_EVAL_DIR}`], { cwd: REPO_ROOT, encoding: 'utf8' });
+    const dirty = status.trim() !== '';
     return dirty ? `${head} (커밋 안 된 변경 있음)` : head;
   } catch {
     return null;
@@ -219,7 +222,7 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   await writeFile(`${base}.cases.json`, `${JSON.stringify(cases)}\n`);
   console.log(`  리포트 저장: ${base}.json, .md`);
   if (values.docs) {
-    const docsDir = join(REPO_ROOT, 'docs/eval');
+    const docsDir = join(REPO_ROOT, DOCS_EVAL_DIR);
     await mkdir(docsDir, { recursive: true });
     const docsPath = join(docsDir, `${MODE}-${run.key}.md`);
     await writeFile(docsPath, markdown);
@@ -240,6 +243,8 @@ function printSummary(report: EvalReport): void {
 }
 
 async function main(): Promise<void> {
+  // 실행 시작 시점의 코드 상태, 앞선 실행이 쓴 리포트가 뒤 실행의 판정에 섞이지 않게 한 번만 확인
+  const commit = gitCommit();
   if (MODE === 'real' && !process.env.ANTHROPIC_API_KEY) {
     printSetupGuide();
     return;
@@ -345,7 +350,7 @@ async function main(): Promise<void> {
           rates: run.injection === null || run.injection === NO_INJECTION ? {} : run.injection.rates,
         },
         generatedAt: new Date().toISOString(),
-        gitCommit: gitCommit(),
+        gitCommit: commit,
         dataset: {
           seed: manifest.config.seed,
           referenceDate: manifest.config.referenceDate,
