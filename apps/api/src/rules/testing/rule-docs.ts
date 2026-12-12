@@ -30,10 +30,9 @@ export function normalDocs(claimId = 'claim-1'): RuleDocument[] {
 }
 
 // 지정 유형 문서의 필드만 바꾼 claim 입력
-export function inputWith(patch: { [K in 'CLAIM_FORM' | 'ITEMIZED_BILL' | 'RECEIPT']?: Record<string, unknown> } = {}, priorDocuments: RuleDocument[] = []): ClaimRuleInput {
+export function inputWith(patch: { [K in 'CLAIM_FORM' | 'ITEMIZED_BILL' | 'RECEIPT' | 'BANK_COPY']?: Record<string, unknown> } = {}, priorDocuments: RuleDocument[] = []): ClaimRuleInput {
   const documents = normalDocs().map((doc) => {
-    const key = doc.type;
-    const change = key === 'CLAIM_FORM' || key === 'ITEMIZED_BILL' || key === 'RECEIPT' ? patch[key] : undefined;
+    const change = doc.type === null ? undefined : patch[doc.type];
     return change === undefined || doc.fields === null ? doc : { ...doc, fields: { ...doc.fields, ...change } };
   });
   return { documents, priorDocuments };

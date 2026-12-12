@@ -33,6 +33,18 @@ describe('규칙 엔진과 참조 판정기 대조', () => {
     expect(mismatches).toEqual([]);
   });
 
+  it.each(SEEDS)('seed %i: 정상 세트는 R-08, R-09를 판정하고 모두 통과', (seed) => {
+    const { sets } = generateDataset({ seed });
+    const normals = sets.filter((set) => set.scenario === 'NORMAL');
+    const checks = normals.flatMap((set) =>
+      evaluateClaim({ documents: toRuleDocuments(set), priorDocuments: [] }, CONFIG)
+        .filter((check) => check.ruleId === 'R-08' || check.ruleId === 'R-09')
+        .map((check) => ({ setId: set.setId, ruleId: check.ruleId, applicable: check.applicable, passed: check.passed })));
+    expect(normals.length).toBeGreaterThan(0);
+    expect(checks.filter((check) => !check.applicable || !check.passed)).toEqual([]);
+    expect(checks).toHaveLength(normals.length * 2);
+  });
+
   it('R-03 세트를 같은 파일로 다시 내면 SAME_FILE로 잡음', () => {
     const { sets } = generateDataset({ seed: 42 });
     const duplicate = sets.find((set) => set.scenario === 'R-03');

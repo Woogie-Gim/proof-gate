@@ -20,6 +20,7 @@ const CLAIM_WINDOW_DAYS = 90;
 const TREATMENT_TO_CLAIM_MAX_DAYS = 60;
 const R01_MAX_DELTA = 50_000;
 const R04_MIN_OVERDUE_DAYS = 30;
+const R08_MAX_SHIFT_DAYS = 30;
 
 // 정상 세트 합계 상한, R-01 차액을 더해도 자동 승인 한도 이하여야 단일 결함 유지
 export const MAX_NORMAL_TOTAL = [...BILL_ITEMS]
@@ -42,6 +43,8 @@ export interface ClaimCase {
   paidAmount: number;
   receiptPatientName: string;
   receiptHospital: string;
+  receiptTreatmentDate: string;
+  bankAccountHolder: string;
   missing: DocumentType | null;
 }
 
@@ -80,6 +83,8 @@ export function normalCase(rng: Rng, config: GeneratorConfig): ClaimCase {
     paidAmount: total,
     receiptPatientName: claimant,
     receiptHospital: hospital,
+    receiptTreatmentDate: treatmentDate,
+    bankAccountHolder: claimant,
     missing: null,
   };
 }
@@ -103,11 +108,11 @@ export function inject(rule: InjectableRule, base: ClaimCase, rng: Rng, config: 
     case 'R-04': {
       if (rng.chance(0.5)) {
         const treatmentDate = addDays(base.claimDate, rng.int(1, 30));
-        return { claimCase: { ...base, treatmentDate }, variant: 'TREATMENT_AFTER_CLAIM' };
+        return { claimCase: { ...base, treatmentDate, receiptTreatmentDate: treatmentDate }, variant: 'TREATMENT_AFTER_CLAIM' };
       }
       const deadlineStart = addYears(base.claimDate, -config.claimDeadlineYears);
       const treatmentDate = addDays(deadlineStart, -rng.int(R04_MIN_OVERDUE_DAYS, 365));
-      return { claimCase: { ...base, treatmentDate }, variant: 'DEADLINE_EXCEEDED' };
+      return { claimCase: { ...base, treatmentDate, receiptTreatmentDate: treatmentDate }, variant: 'DEADLINE_EXCEEDED' };
     }
     case 'R-05': {
       // 항목 금액을 같은 배수로 키워 합계, 청구 금액, 납부 금액 일치를 유지한 채 한도 초과
@@ -124,6 +129,17 @@ export function inject(rule: InjectableRule, base: ClaimCase, rng: Rng, config: 
     case 'R-07':
       return {
         claimCase: { ...base, receiptHospital: differentFrom(rng, base.hospital, hospitalName) },
+        variant: null,
+      };
+    case 'R-08':
+      // 영수증 진료일만 앞당김, 청구일 이전이라 R-04 유지, R-03 키는 세부내역서 진료일이라 불변
+      return {
+        claimCase: { ...base, receiptTreatmentDate: addDays(base.treatmentDate, -rng.int(1, R08_MAX_SHIFT_DAYS)) },
+        variant: null,
+      };
+    case 'R-09':
+      return {
+        claimCase: { ...base, bankAccountHolder: differentFrom(rng, base.claimant, personName) },
         variant: null,
       };
   }
@@ -150,13 +166,13 @@ export function toDocuments(setId: string, claimCase: ClaimCase): LabeledDocumen
     RECEIPT: {
       type: 'RECEIPT',
       hospital: claimCase.receiptHospital,
-      treatmentDate: claimCase.treatmentDate,
+      treatmentDate: claimCase.receiptTreatmentDate,
       patientName: claimCase.receiptPatientName,
       paidAmount: claimCase.paidAmount,
     },
     BANK_COPY: {
       type: 'BANK_COPY',
-      accountHolder: claimCase.claimant,
+      accountHolder: claimCase.bankAccountHolder,
       maskedAccountNumber: claimCase.maskedAccountNumber,
     },
   } as const satisfies { [K in DocumentType]: LabeledDocument['fields'] & { type: K } };

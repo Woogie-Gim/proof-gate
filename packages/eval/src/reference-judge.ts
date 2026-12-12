@@ -34,6 +34,7 @@ export function referenceViolations(set: ClaimSetLabel, earlier: readonly ClaimS
   const claim = find(set, 'CLAIM_FORM');
   const bill = find(set, 'ITEMIZED_BILL');
   const receipt = find(set, 'RECEIPT');
+  const bank = find(set, 'BANK_COPY');
   const violations: RuleId[] = [];
 
   if (claim?.claimAmount != null && bill?.items) {
@@ -57,6 +58,10 @@ export function referenceViolations(set: ClaimSetLabel, earlier: readonly ClaimS
   if (claim?.claimAmount != null && claim.claimAmount > config.autoApproveLimit) violations.push('R-05');
   if (claim?.claimant && receipt?.patientName && squash(claim.claimant) !== squash(receipt.patientName)) violations.push('R-06');
   if (bill?.hospital && receipt?.hospital && squash(bill.hospital) !== squash(receipt.hospital)) violations.push('R-07');
+  // 같은 진료의 두 서류는 진료일이 같아야 함, 날짜 형식은 스키마가 보장
+  if (bill?.treatmentDate && receipt?.treatmentDate && bill.treatmentDate !== receipt.treatmentDate) violations.push('R-08');
+  // 청구서에 적은 예금주와 첨부 통장 예금주, 통장 사본이 없으면 비교하지 않음
+  if (claim?.accountHolder && bank?.accountHolder && squash(claim.accountHolder) !== squash(bank.accountHolder)) violations.push('R-09');
 
   return violations;
 }

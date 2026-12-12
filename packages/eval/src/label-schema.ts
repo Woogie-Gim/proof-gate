@@ -4,7 +4,7 @@ import { generatorConfigSchema } from './config.js';
 
 // 합성 청구 세트 정답 라벨, SPEC 6.2 시나리오 기준
 
-export const RULE_IDS = ['R-01', 'R-02', 'R-03', 'R-04', 'R-05', 'R-06', 'R-07'] as const;
+export const RULE_IDS = ['R-01', 'R-02', 'R-03', 'R-04', 'R-05', 'R-06', 'R-07', 'R-08', 'R-09'] as const;
 export const SCENARIOS = ['NORMAL', ...RULE_IDS] as const;
 export const ROUTES = ['AUTO_APPROVED', 'NEEDS_REVIEW'] as const;
 

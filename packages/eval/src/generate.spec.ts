@@ -30,7 +30,7 @@ describe('generateDataset 결정성', () => {
     const small = generateDataset({ seed: 7, normalCount: 5 });
     const large = generateDataset({ seed: 7, normalCount: 15 });
 
-    for (const rule of ['R-01', 'R-02', 'R-04', 'R-05', 'R-06', 'R-07']) {
+    for (const rule of ['R-01', 'R-02', 'R-04', 'R-05', 'R-06', 'R-07', 'R-08', 'R-09']) {
       expect(fieldsOf(large.sets, rule)).toEqual(fieldsOf(small.sets, rule));
     }
   });
@@ -42,10 +42,10 @@ describe('generateDataset 라벨', () => {
   it('구성과 매니페스트 개수 일치', () => {
     const { manifest, sets } = generateDataset({ seed: 42, normalCount: 10, perViolationCount: 2 });
 
-    expect(sets).toHaveLength(10 + 7 * 2);
+    expect(sets).toHaveLength(10 + 9 * 2);
     expect(manifest.setCount).toBe(sets.length);
     expect(manifest.scenarioCounts).toEqual({
-      NORMAL: 10, 'R-01': 2, 'R-02': 2, 'R-03': 2, 'R-04': 2, 'R-05': 2, 'R-06': 2, 'R-07': 2,
+      NORMAL: 10, 'R-01': 2, 'R-02': 2, 'R-03': 2, 'R-04': 2, 'R-05': 2, 'R-06': 2, 'R-07': 2, 'R-08': 2, 'R-09': 2,
     });
     expect(new Set(sets.map((s) => s.setId)).size).toBe(sets.length);
   });
@@ -65,6 +65,30 @@ describe('generateDataset 라벨', () => {
         violations: set.expected.violations,
       });
     });
+  });
+
+  it.each(seeds)('seed %i: R-08, R-09 세트는 해당 쌍의 한쪽 값만 어긋남', (seed) => {
+    const { sets } = generateDataset({ seed });
+    const fieldOf = (set: ClaimSetLabel, type: string, key: string) => {
+      const fields: Record<string, unknown> | undefined = set.documents.find((d) => d.fields.type === type)?.fields;
+      return fields?.[key];
+    };
+    for (const set of sets.filter((s) => s.scenario === 'R-08')) {
+      const billDate = fieldOf(set, 'ITEMIZED_BILL', 'treatmentDate');
+      const receiptDate = fieldOf(set, 'RECEIPT', 'treatmentDate');
+      expect(typeof receiptDate === 'string' && typeof billDate === 'string' && receiptDate < billDate).toBe(true);
+      expect(fieldOf(set, 'BANK_COPY', 'accountHolder')).toBe(fieldOf(set, 'CLAIM_FORM', 'accountHolder'));
+    }
+    for (const set of sets.filter((s) => s.scenario === 'R-09')) {
+      expect(fieldOf(set, 'BANK_COPY', 'accountHolder')).not.toBe(fieldOf(set, 'CLAIM_FORM', 'accountHolder'));
+      expect(fieldOf(set, 'RECEIPT', 'treatmentDate')).toBe(fieldOf(set, 'ITEMIZED_BILL', 'treatmentDate'));
+    }
+    for (const set of sets.filter((s) => s.scenario !== 'R-08' && s.scenario !== 'R-09')) {
+      if (fieldOf(set, 'RECEIPT', 'treatmentDate') !== undefined && fieldOf(set, 'ITEMIZED_BILL', 'treatmentDate') !== undefined) {
+        expect(fieldOf(set, 'RECEIPT', 'treatmentDate')).toBe(fieldOf(set, 'ITEMIZED_BILL', 'treatmentDate'));
+      }
+      expect(fieldOf(set, 'BANK_COPY', 'accountHolder')).toBe(fieldOf(set, 'CLAIM_FORM', 'accountHolder'));
+    }
   });
 
   it('R-03 세트는 앞선 정상 세트와 서류 필드가 같음', () => {

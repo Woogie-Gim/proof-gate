@@ -2,7 +2,7 @@ import type { DocumentType, ExtractedDocument } from '@proofgate/schema';
 
 // 규칙 엔진 입력과 결과, SPEC 4.1
 
-export const RULE_IDS = ['R-01', 'R-02', 'R-03', 'R-04', 'R-05', 'R-06', 'R-07'] as const;
+export const RULE_IDS = ['R-01', 'R-02', 'R-03', 'R-04', 'R-05', 'R-06', 'R-07', 'R-08', 'R-09'] as const;
 export type RuleId = (typeof RULE_IDS)[number];
 
 // 규칙 판정 대상 문서, 분류 실패 문서는 type과 fields가 null
