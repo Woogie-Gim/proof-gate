@@ -12,6 +12,7 @@ import {
   type EvalReport,
   renderMarkdown,
   type ReportMeta,
+  scriptArgs,
 } from '@proofgate/eval';
 import { documentTypeSchema } from '@proofgate/schema';
 import { config } from 'dotenv';
@@ -41,7 +42,6 @@ import {
   readLabel,
   readRenderedSetIds,
   resetPipeline,
-  scriptArgs,
   startProcess,
   upload,
   usd,

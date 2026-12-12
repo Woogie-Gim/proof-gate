@@ -1,6 +1,7 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { scriptArgs } from './cli-args.js';
 import type { GeneratorConfigInput } from './config.js';
 import { generateDataset } from './generate.js';
 import { renderDataset } from './render/renderer.js';
@@ -8,6 +9,7 @@ import { renderDataset } from './render/renderer.js';
 // 서류 렌더 CLI, 예: pnpm --filter eval render -- --seed 42 --limit 5
 
 const { values } = parseArgs({
+  args: scriptArgs(),
   options: {
     seed: { type: 'string', default: '42' },
     out: { type: 'string', default: 'out' },

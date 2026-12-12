@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import type { ClaimSetLabel } from '@proofgate/eval';
+import { type ClaimSetLabel, scriptArgs } from '@proofgate/eval';
 import { config } from 'dotenv';
 import { z } from 'zod';
 import { ERROR_KINDS, type ErrorKind, INJECTION_RATE, type InjectionConfig, NO_INJECTION, planInjections, uniformRates } from '../src/llm/error-injection';
@@ -23,7 +23,6 @@ import {
   readRenderedSetIds,
   reasonsOf,
   resetPipeline,
-  scriptArgs,
   sleep,
   startProcess,
   upload as uploadSet,

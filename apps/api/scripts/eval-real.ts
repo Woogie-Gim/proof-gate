@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { claimSetLabelSchema, compareFields, type FieldMatch } from '@proofgate/eval';
+import { claimSetLabelSchema, compareFields, type FieldMatch, scriptArgs } from '@proofgate/eval';
 import { documentSchemas, type DocumentType, documentTypeSchema, type ExtractedDocument } from '@proofgate/schema';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { config } from 'dotenv';
@@ -24,6 +24,7 @@ import type { LlmInput } from '../src/llm/llm.types';
 config({ path: ['../../.env', '.env'], quiet: true });
 
 const { values } = parseArgs({
+  args: scriptArgs(),
   options: {
     sets: { type: 'string', default: 'set-0001' },
     levels: { type: 'string', default: '1,2' },

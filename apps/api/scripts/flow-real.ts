@@ -1,4 +1,5 @@
 import { parseArgs } from 'node:util';
+import { scriptArgs } from '@proofgate/eval';
 import { config } from 'dotenv';
 import { z } from 'zod';
 import { envSchema } from '../src/config/env';
@@ -33,6 +34,7 @@ import {
 config({ path: ['../../.env', '.env'], quiet: true });
 
 const { values } = parseArgs({
+  args: scriptArgs(),
   options: {
     // 세트ID:열화 단계 목록
     sets: { type: 'string', default: 'set-0001:1,set-0021:2' },

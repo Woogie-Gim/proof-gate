@@ -1,12 +1,14 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { scriptArgs } from './cli-args.js';
 import type { GeneratorConfigInput } from './config.js';
 import { generateDataset } from './generate.js';
 
 // 합성 라벨 생성 CLI, 예: pnpm --filter eval generate -- --seed 42 --out out
 
 const { values } = parseArgs({
+  args: scriptArgs(),
   options: {
     seed: { type: 'string', default: '42' },
     out: { type: 'string', default: 'out' },

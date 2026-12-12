@@ -18,11 +18,6 @@ import { sha256Hex } from '../src/storage/storage-key';
 
 // flow:check와 flow:real 공용 헬퍼, 렌더 PNG 업로드부터 분기 결과 수집까지
 
-// pnpm run이 넘기는 맨 앞 구분자 --를 뺀 스크립트 인자
-export function scriptArgs(argv: readonly string[] = process.argv.slice(2)): string[] {
-  return argv[0] === '--' ? argv.slice(1) : [...argv];
-}
-
 export const REPO_ROOT = resolve(__dirname, '../../..');
 export const API_DIR = resolve(__dirname, '..');
 export const EVAL_OUT = join(REPO_ROOT, 'packages/eval/out');
