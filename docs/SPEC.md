@@ -68,15 +68,17 @@ packages/schema의 Zod 스키마가 기준이며 `type` 필드로 문서 유형�
 | R-05 | 청구 금액이 자동 승인 한도 이하 (가안: 1,000,000원) | 검수 큐 |
 | R-06 | 청구서 청구인과 영수증 환자명 일치 | 검수 큐 |
 | R-07 | 세부내역서와 영수증의 의료기관 일치 | 검수 큐 |
+| R-08 | 세부내역서와 영수증의 진료일 일치 | 검수 큐 |
+| R-09 | 청구서 지급 계좌 예금주와 통장 사본 예금주 일치 | 검수 큐 |
 
 ### 4.1 규칙 판정 상세
 
 규칙 엔진은 `apps/api/src/rules`의 순수 함수이며 DB 없이 단위 테스트합니다. VALIDATE 단계가 입력을 모아 넘기고 결과를 validations에 기록합니다.
 
 - 입력: claim 문서 목록(document_id, file_hash, 유형, 규칙 값), 분류 실패 문서 수, R-03용 앞선 claim 문서 목록, 설정(청구 기한, 자동 승인 한도). 규칙 값은 1회차 추출값이고 1회차가 스키마 위반이면 2회차 값입니다(7.5). 같은 유형이 2건 이상이면 규칙 값이 있는 첫 문서를 씁니다.
-- 결과: 규칙마다 `{ ruleId, applicable, passed, code, evidence, detail }`. applicable=false(판정 불가)면 passed=true입니다. code는 위반 세부 사유이고 evidence는 문제가 된 문서와 필드 목록 `{ documentId, type, field, value }`입니다. 분기 사유 코드(7.5)는 규칙 ID이고 세부 code와 근거는 validations.detail과 VALIDATE 단계 결과에 남깁니다.
+- 결과: 규칙마다 `{ ruleId, applicable, passed, code, evidence, targets, detail }`. applicable=false(판정 불가)면 passed=true입니다. code는 위반 세부 사유이고 evidence는 문제가 된 문서와 필드 목록 `{ documentId, type, field, value }`이며, targets는 이 결과를 validations에 기록할 문서입니다. 분기 사유 코드(7.5)는 규칙 ID이고 세부 code와 근거는 validations.detail과 VALIDATE 단계 결과에 남깁니다.
 - 판정 불가: 규칙에 필요한 서류가 없거나 값이 null이면 판정 불가입니다. 빠진 서류는 R-02가, null 값은 NULL_FIELD 분기가 따로 잡습니다.
-- 이름과 기관명 비교(R-03 키, R-06, R-07)는 앞뒤 공백과 내부 공백을 모두 지운 뒤 완전 일치로 봅니다. 모델이 "홍 길순"처럼 띄어 읽어도 같은 값으로 보기 위해서입니다.
+- 이름과 기관명 비교(R-03 키, R-06, R-07, R-09)는 앞뒤 공백과 내부 공백을 모두 지운 뒤 완전 일치로 봅니다. 모델이 "홍 길순"처럼 띄어 읽어도 같은 값으로 보기 위해서입니다.
 
 | ID | 판정 | 세부 사유 code | 근거 필드 | 기록 문서 |
 | --- | --- | --- | --- | --- |
@@ -87,6 +89,8 @@ packages/schema의 Zod 스키마가 기준이며 `type` 필드로 문서 유형�
 | R-05 | 청구서 청구 금액 <= 자동 승인 한도 | OVER_LIMIT | 청구서 claimAmount | 청구서 |
 | R-06 | 청구서 청구인 = 영수증 환자명 | CLAIMANT_MISMATCH | 청구서 claimant, 영수증 patientName | 청구서, 영수증 |
 | R-07 | 세부내역서 의료기관 = 영수증 의료기관 | HOSPITAL_MISMATCH | 세부내역서와 영수증 hospital | 세부내역서, 영수증 |
+| R-08 | 세부내역서 진료일 = 영수증 진료일 | TREATMENT_DATE_MISMATCH | 세부내역서와 영수증 treatmentDate | 세부내역서, 영수증 |
+| R-09 | 청구서 예금주 = 통장 사본 예금주. 통장 사본이 없으면 판정 불가 | ACCOUNT_HOLDER_MISMATCH | 청구서와 통장 사본 accountHolder | 청구서, 통장 사본 |
 
 R-02 필수서류와 분류 실패, 오분류
 
@@ -112,6 +116,35 @@ R-04, R-05 설정값
 
 - 진료일이 청구일과 같은 날이면 통과입니다. 세부내역서와 영수증의 진료일을 각각 판정하고 하나라도 어기면 위반입니다.
 - 관리자 설정(settings) 우선 적용은 W6 설정 화면에서 다룹니다. 합성 생성기 기본값(packages/eval config)과 같은 값을 씁니다.
+
+문서 간 일치 규칙 (R-06에서 R-09)
+
+W4 모의 평가(주입 있음, 종류별 0.15)에서 자동 승인된 3건 중 2건이 값 오독이었고, 둘 다 다른 서류의 같은 값과 비교했다면 잡을 수 있었습니다.
+
+| 세트 | 단계 | 틀린 필드 (정답 → 채택 값) | 같은 claim의 비교 가능한 값 | 놓친 이유 |
+| --- | --- | --- | --- | --- |
+| set-0005 (NORMAL) | L3 | 영수증 treatmentDate "2026-10-07" → "2026-10-05" (값 변경 주입) | 세부내역서 treatmentDate "2026-10-07" | R-04는 두 진료일을 각각 청구일과 비교할 뿐 서로 비교하지 않음 |
+| set-0020 (NORMAL) | L3 | 통장 사본 accountHolder "김태다" → "김쟢다" (값 변경 주입) | 청구서 accountHolder "김태다" | 통장 사본 필드를 보는 규칙이 없음 |
+
+3절 필드 전체에서 서로 다른 문서에 같은 의미로 나오는 쌍을 찾고, 실제 청구에서도 반드시 같아야 하는 쌍만 규칙으로 채택했습니다.
+
+| 필드 쌍 | 비교 문서와 필드 | 정규화 | 불일치 code | 결정 |
+| --- | --- | --- | --- | --- |
+| 청구인과 환자명 | 청구서 claimant, 영수증 patientName | 공백 전부 제거 후 완전 일치 | CLAIMANT_MISMATCH | 채택 (기존 R-06) |
+| 의료기관 | 세부내역서 hospital, 영수증 hospital | 공백 전부 제거 후 완전 일치 | HOSPITAL_MISMATCH | 채택 (기존 R-07) |
+| 진료일 | 세부내역서 treatmentDate, 영수증 treatmentDate | 없음. 스키마가 YYYY-MM-DD 형식을 보장하므로 문자열 완전 일치 | TREATMENT_DATE_MISMATCH | 채택 (R-08). 통원 1회 청구라 두 서류는 같은 진료의 기록 |
+| 예금주 | 청구서 accountHolder, 통장 사본 accountHolder | 공백 전부 제거 후 완전 일치 | ACCOUNT_HOLDER_MISMATCH | 채택 (R-09). 청구서에 적은 지급 계좌의 예금주는 첨부한 통장의 예금주와 같아야 함 |
+| 청구인과 예금주 | 청구서 claimant, 청구서 또는 통장 사본 accountHolder | - | - | 미채택. 미성년자 청구의 보호자 계좌처럼 본인 외 계좌로 받는 청구가 정상으로 있음. 합성 데이터에서는 항상 같지만 규칙으로 두면 실제 정상 청구를 오탐 |
+| 환자명과 예금주 | 영수증 patientName, 통장 사본 accountHolder | - | - | 미채택. 위와 같은 이유 |
+| 청구 금액과 납부 금액 | 청구서 claimAmount, 영수증 paidAmount | - | - | 미채택. 청구 금액은 납부액 중 보상 대상 부분만일 수 있어 같다는 보장이 없음. 합성 데이터에서는 같음 |
+| 세부내역서 합계와 납부 금액 | 세부내역서 total, 영수증 paidAmount | - | - | 미채택. 세부내역서 합계는 공단 부담분을 포함한 총 진료비일 수 있어 본인 납부액과 다름 |
+| 진료일과 청구일 | 세부내역서, 영수증 treatmentDate와 청구서 claimDate | - | - | 같은 값이 아니라 선후와 기한 관계이며 R-04가 판정 |
+| 계좌번호 | 통장 사본 maskedAccountNumber | - | - | 3절 다른 문서에 비교할 필드가 없음. 청구서에 계좌번호 필드를 추가하면 후보 |
+| 세부내역서 항목 합계와 total | 세부내역서 items, total | - | - | 한 문서 안의 관계라 이 표(문서 간)의 범위 밖. R-01은 total을 쓰지 않음 |
+
+- 판정 불가: 비교할 두 서류 중 하나가 없거나 두 값 중 하나라도 null이면 applicable=false(passed=true)입니다. null 값은 NULL_FIELD 분기가 따로 잡으므로 규칙 위반으로 다시 세지 않습니다. 통장 사본은 필수 서류가 아니므로(R-02) 없으면 R-09는 판정 불가이고 다른 사유도 붙지 않습니다.
+- 기록 문서: 불일치하면 어느 쪽 값이 틀렸는지 엔진이 알 수 없으므로 비교한 두 문서 모두를 targets로 두고, evidence에 두 문서의 값을 함께 남깁니다.
+- 한계: 두 서류가 같은 오답을 갖거나(예: 같은 진료일로 둘 다 잘못 읽음) 비교 상대가 없는 필드의 오독은 이 규칙들로 잡을 수 없습니다.
 
 ## 5. 데이터 모델
 
@@ -195,8 +228,10 @@ llm_calls는 감사 로그와 별도로 모델 API 호출 시도 1건마다 1행
 | R-05 | 모든 금액이 서로 일치하지만 한도 초과 | R-05 | NEEDS_REVIEW |
 | R-06 | 영수증 환자명이 청구인과 다름 | R-06 | NEEDS_REVIEW |
 | R-07 | 영수증 의료기관이 세부내역서와 다름 | R-07 | NEEDS_REVIEW |
+| R-08 | 영수증 진료일만 세부내역서 진료일보다 1~30일 앞섬. 청구일 이후로 가지 않아 R-04를 건드리지 않고, R-03 키는 세부내역서 진료일이라 바뀌지 않음 | R-08 | NEEDS_REVIEW |
+| R-09 | 통장 사본 예금주만 청구인과 다른 가짜 이름 | R-09 | NEEDS_REVIEW |
 
-- R-02에서 빠진 서류가 필요한 규칙(R-01, R-06, R-07)은 판정 불가로 보고 위반으로 세지 않습니다.
+- R-02에서 빠진 서류가 필요한 규칙(R-01, R-06, R-07, R-08)은 판정 불가로 보고 위반으로 세지 않습니다.
 - 경계값 오판을 피하기 위해 위반 세트는 기준에서 충분히 떨어진 값으로 만듭니다.
 
 ### 6.3 서류 렌더링
@@ -243,7 +278,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 - 평가 단위(claim): 세트 하나를 열화 단계 하나로 렌더한 서류 묶음을 한 번 업로드한 것입니다. 같은 세트라도 L1, L2, L3은 서로 다른 claim으로 셉니다.
 - claim 최종 분기: claim의 문서 중 하나라도 NEEDS_REVIEW면 NEEDS_REVIEW이고, 모든 문서가 AUTO_APPROVED면 AUTO_APPROVED입니다.
-- 라벨상 위반 claim: 정답 라벨 `expected.violations`가 비어 있지 않은 세트(R-01에서 R-07 시나리오)의 claim입니다. 라벨상 정상 claim은 NORMAL 세트의 claim입니다.
+- 라벨상 위반 claim: 정답 라벨 `expected.violations`가 비어 있지 않은 세트(R-01에서 R-09 시나리오)의 claim입니다. 라벨상 정상 claim은 NORMAL 세트의 claim입니다.
 - 채택 값: 문서의 EXTRACT 단계 결과 `fields`, 즉 1회차 추출이 스키마를 통과하면 1회차, 아니면 2회차 값입니다(7.5). 규칙 엔진에 들어가는 값과 같습니다.
 - 필드: 정답 라벨 문서의 최상위 키에서 `type`을 뺀 것입니다. 세부내역서 `items`는 배열 전체를 한 필드로 보고 깊게 비교합니다. 문자열은 앞뒤 공백만 무시하고 나머지는 정확히 같아야 일치입니다.
 - 분모가 0인 비율은 숫자로 만들지 않습니다. JSON 리포트는 `rate: null`과 `display: "해당 없음"`을, 마크다운 리포트는 "해당 없음"을 씁니다.
@@ -375,7 +410,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 
 ### 7.5 검증, 신뢰도, 분기
 
-- 검증: 규칙 엔진이 claim 단위로 R-01~R-07을 판정하고(4.1), 문서마다 그 문서가 기록 대상인 규칙 결과만 validations에 기록합니다. 판정 불가는 passed=true, detail.applicable=false입니다. 규칙에 쓰는 값은 1회차 추출값이고, 1회차가 스키마 위반이면 2회차 값입니다. 문서의 위반 목록은 그 문서에 기록된 규칙 중 applicable이고 passed=false인 규칙 ID입니다.
+- 검증: 규칙 엔진이 claim 단위로 R-01~R-09를 판정하고(4.1), 문서마다 그 문서가 기록 대상인 규칙 결과만 validations에 기록합니다. 판정 불가는 passed=true, detail.applicable=false입니다. 규칙에 쓰는 값은 1회차 추출값이고, 1회차가 스키마 위반이면 2회차 값입니다. 문서의 위반 목록은 그 문서에 기록된 규칙 중 applicable이고 passed=false인 규칙 ID입니다.
 - 필드 신뢰도: 두 회차 값이 같고 null이 아니면 1.0, 값이 다르면 0.5, 어느 회차든 null이면 0입니다. 배열 필드(items)는 전체를 깊게 비교합니다.
 - 문서 신뢰도: 핵심 필드 신뢰도의 최솟값입니다. 핵심 필드는 문서 유형별 전 필드입니다.
 - 임계값: settings의 `confidence_threshold`를 읽고, 없으면 환경변수 `CONFIDENCE_THRESHOLD_DEFAULT`(기본 0.8)를 씁니다.
@@ -397,7 +432,7 @@ HTML 템플릿과 Playwright(Chromium)로 PNG와 PDF를 만듭니다. canvas 직
 | 마스킹 | 원본 복사 | 민감 필드 마스킹 | 실제 개인정보 서류 투입 전 | apps/api/src/pipeline/pipeline.service.ts |
 | 불일치 필드 판정 | 없음 (대형 모델 호출 경로만 있음) | 두 회차가 어긋난 필드를 대형 모델이 판정 | W5 | apps/api/src/llm |
 | 입력 형식 | PNG만 (PDF는 분류 실패) | PDF 입력 | 미정 | apps/api/src/llm |
-| 규칙 | 완료: R-01~R-07 규칙 엔진, claim 단위 판정 (4.1) | 기한과 한도를 settings 관리자 설정으로 | W4 완료, 설정 화면은 W6 | apps/api/src/rules |
+| 규칙 | 완료: R-01~R-09 규칙 엔진, claim 단위 판정 (4.1) | 기한과 한도를 settings 관리자 설정으로 | W4 완료, 설정 화면은 W6 | apps/api/src/rules |
 | 필드 신뢰도 | 회차 일치와 null만 사용 | 규칙 통과 여부, 모델 자기평가 조합 | W5 | apps/api/src/confidence |
 | 핵심 필드 | 유형별 전 필드 | 평가 결과로 선정 | W5 | apps/api/src/confidence |
 | 분기 | 7.5 표, 자동 승인 한도는 R-05 위반으로 반영(완료) | 튜닝된 임계값 | W5 | apps/api/src/routing |
