@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import type { ClaimSetLabel } from '@proofgate/eval';
 import { config } from 'dotenv';
 import { z } from 'zod';
-import { ERROR_KINDS, type ErrorKind, type InjectionConfig, NO_INJECTION, planInjections } from '../src/llm/error-injection';
+import { ERROR_KINDS, type ErrorKind, INJECTION_RATE, type InjectionConfig, NO_INJECTION, planInjections, uniformRates } from '../src/llm/error-injection';
 import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
 import { MockLlmProvider } from '../src/llm/mock-llm.provider';
 import { contentKey } from '../src/pipeline/content-key';
@@ -43,7 +43,8 @@ const { values } = parseArgs({
     'per-scenario': { type: 'string', default: '2' },
     sets: { type: 'string' },
     level: { type: 'string', default: '2' },
-    rate: { type: 'string', default: '0.15' },
+    // 종류별 검출 경로 확인이 목적이라 소수 세트에서도 주입이 생기도록 스트레스 비율이 기본
+    rate: { type: 'string', default: String(INJECTION_RATE.stress) },
     seed: { type: 'string', default: '42' },
     port: { type: 'string', default: '3101' },
     timeout: { type: 'string', default: '120' },
@@ -290,10 +291,7 @@ async function main(): Promise<void> {
 
   const rate = Number(values.rate);
   await runScenario('주입 없음', NO_INJECTION, sets);
-  await runScenario('주입 있음', {
-    seed: Number(values.seed),
-    rates: { valueChange: rate, nullField: rate, formatViolation: rate, runMismatch: rate, misclassify: rate },
-  }, sets);
+  await runScenario('주입 있음', { seed: Number(values.seed), rates: uniformRates(rate) }, sets);
 
   console.log(failures.length === 0 ? '\n결과: 전 항목 통과' : `\n결과: 실패 ${failures.length}건\n- ${failures.join('\n- ')}`);
   if (failures.length > 0) process.exitCode = 1;

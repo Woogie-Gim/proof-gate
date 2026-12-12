@@ -11,6 +11,13 @@ export interface InjectionConfig {
   rates: Record<ErrorKind, number>;
 }
 
+// 모의 주입 종류별 비율, 평가 기본은 realistic, 검출 경로 스트레스 확인은 stress (SPEC 7.3)
+export const INJECTION_RATE = { realistic: 0.03, stress: 0.15 } as const;
+
+export function uniformRates(rate: number): Record<ErrorKind, number> {
+  return { valueChange: rate, nullField: rate, formatViolation: rate, runMismatch: rate, misclassify: rate };
+}
+
 export const NO_INJECTION: InjectionConfig = {
   seed: 0,
   rates: { valueChange: 0, nullField: 0, formatViolation: 0, runMismatch: 0, misclassify: 0 },

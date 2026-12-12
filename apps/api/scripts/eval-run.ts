@@ -19,7 +19,7 @@ import { z } from 'zod';
 import { type Env, envSchema } from '../src/config/env';
 import { createClaudeProvider } from '../src/llm/claude-provider.factory';
 import { roundUsd } from '../src/llm/cost';
-import { type InjectionConfig, NO_INJECTION, planInjections } from '../src/llm/error-injection';
+import { INJECTION_RATE, type InjectionConfig, NO_INJECTION, planInjections, uniformRates } from '../src/llm/error-injection';
 import { PrismaLlmCallStore } from '../src/llm/llm-call-ledger';
 import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
 import { MockLlmProvider } from '../src/llm/mock-llm.provider';
@@ -52,6 +52,7 @@ import {
 // 평가 실행, 렌더 PNG를 파이프라인에 올려 최종 분기와 채택 값을 모으고 SPEC 6.5 지표 리포트 저장
 // 로컬 Postgres, Redis, SeaweedFS와 렌더 결과가 필요하고 파이프라인 테이블을 비우므로 pnpm run check와 CI에는 넣지 않음
 // 예: pnpm --filter api eval:run -- --docs
+//     pnpm --filter api eval:run -- --stress --docs
 //     pnpm --filter api eval:run -- --mode real --levels 1 --per-scenario 1 --limit 2 --dry-run
 
 config({ path: ['../../.env', '.env'], quiet: true });
@@ -64,7 +65,8 @@ const { values } = parseArgs({
     sets: { type: 'string' },
     'per-scenario': { type: 'string' },
     limit: { type: 'string' },
-    rate: { type: 'string', default: '0.15' },
+    rate: { type: 'string', default: String(INJECTION_RATE.realistic) },
+    stress: { type: 'boolean', default: false },
     seed: { type: 'string', default: '42' },
     port: { type: 'string', default: '3103' },
     timeout: { type: 'string', default: '600' },
@@ -83,7 +85,7 @@ const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
 const routeSchema = z.enum(['AUTO_APPROVED', 'NEEDS_REVIEW']);
 
 interface EvalRun {
-  key: 'none' | 'injected' | 'real';
+  key: 'none' | 'injected' | 'stress' | 'real';
   name: string;
   // 모의 모드 주입 설정, 실모델은 null
   injection: InjectionConfig | null;
@@ -206,13 +208,15 @@ async function confidenceThreshold(ctx: FlowContext, env: Env): Promise<number> 
   return z.number().safeParse(setting?.value).data ?? env.CONFIDENCE_THRESHOLD_DEFAULT;
 }
 
-async function saveReport(report: EvalReport, run: EvalRun): Promise<void> {
+async function saveReport(report: EvalReport, run: EvalRun, cases: readonly EvalCase[]): Promise<void> {
   const markdown = renderMarkdown(report);
   const dir = join(EVAL_OUT, 'eval');
   await mkdir(dir, { recursive: true });
   const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${run.key}`);
   await writeFile(`${base}.json`, `${JSON.stringify(report, null, 2)}\n`);
   await writeFile(`${base}.md`, markdown);
+  // 부분 집합 재계산용 claim 단위 원자료
+  await writeFile(`${base}.cases.json`, `${JSON.stringify(cases)}\n`);
   console.log(`  리포트 저장: ${base}.json, .md`);
   if (values.docs) {
     const docsDir = join(REPO_ROOT, 'docs/eval');
@@ -272,10 +276,8 @@ async function main(): Promise<void> {
       stepModel = { model: mock.model, promptVersion: mock.promptVersions.extract };
       model = { id: mock.model, promptVersions: mock.promptVersions };
       const rate = z.coerce.number().min(0).max(1).parse(values.rate);
-      const injected: InjectionConfig = {
-        seed: Number(values.seed),
-        rates: { valueChange: rate, nullField: rate, formatViolation: rate, runMismatch: rate, misclassify: rate },
-      };
+      const injected: InjectionConfig = { seed: Number(values.seed), rates: uniformRates(rate) };
+      const stress: InjectionConfig = { seed: Number(values.seed), rates: uniformRates(INJECTION_RATE.stress) };
       const mockRun = (key: EvalRun['key'], name: string, cfg: InjectionConfig): EvalRun => ({
         key,
         name,
@@ -292,6 +294,7 @@ async function main(): Promise<void> {
         },
       });
       runs = [mockRun('none', '주입 없음', NO_INJECTION), mockRun('injected', '주입 있음', injected)];
+      if (values.stress) runs.push(mockRun('stress', '스트레스 주입', stress));
     } else {
       const store = new PrismaLlmCallStore(ctx.prisma);
       const provider = createClaudeProvider(env, store);
@@ -361,7 +364,7 @@ async function main(): Promise<void> {
       };
       const report = buildReport(meta, computeMetrics(cases));
       printSummary(report);
-      await saveReport(report, run);
+      await saveReport(report, run, cases);
     }
   } finally {
     await closeFlowContext(ctx);

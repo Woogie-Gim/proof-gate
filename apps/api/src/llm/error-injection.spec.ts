@@ -7,9 +7,11 @@ import {
   ERROR_KINDS,
   type ErrorKind,
   extractWithInjection,
+  INJECTION_RATE,
   type InjectionConfig,
   NO_INJECTION,
   perturb,
+  uniformRates,
   planInjections,
 } from './error-injection';
 
@@ -130,5 +132,17 @@ describe('오류 종류별 동작', () => {
       expect(account).toContain('*');
       expect(account).not.toBe('123-****-5678');
     }
+  });
+});
+
+describe('주입 비율 설정', () => {
+  it('현실화 기본은 종류별 3%, 스트레스는 이전 비율 0.15', () => {
+    expect(INJECTION_RATE).toEqual({ realistic: 0.03, stress: 0.15 });
+  });
+
+  it('uniformRates는 모든 종류에 같은 비율', () => {
+    const rates = uniformRates(INJECTION_RATE.realistic);
+    expect(Object.keys(rates).sort()).toEqual([...ERROR_KINDS].sort());
+    expect(new Set(Object.values(rates))).toEqual(new Set([0.03]));
   });
 });
