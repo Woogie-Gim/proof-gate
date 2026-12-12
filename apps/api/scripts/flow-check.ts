@@ -23,6 +23,7 @@ import {
   readRenderedSetIds,
   reasonsOf,
   resetPipeline,
+  scriptArgs,
   sleep,
   startProcess,
   upload as uploadSet,
@@ -37,6 +38,7 @@ import {
 config({ path: ['../../.env', '.env'], quiet: true });
 
 const { values } = parseArgs({
+  args: scriptArgs(),
   options: {
     'per-scenario': { type: 'string', default: '2' },
     sets: { type: 'string' },

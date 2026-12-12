@@ -41,6 +41,7 @@ import {
   readLabel,
   readRenderedSetIds,
   resetPipeline,
+  scriptArgs,
   startProcess,
   upload,
   usd,
@@ -55,10 +56,8 @@ import {
 
 config({ path: ['../../.env', '.env'], quiet: true });
 
-// pnpm run이 넘기는 맨 앞 구분자 --는 무시
-const argv = process.argv.slice(2);
 const { values } = parseArgs({
-  args: argv[0] === '--' ? argv.slice(1) : argv,
+  args: scriptArgs(),
   options: {
     mode: { type: 'string', default: 'mock' },
     levels: { type: 'string' },
