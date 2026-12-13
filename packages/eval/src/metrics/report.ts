@@ -1,5 +1,6 @@
+import type { SplitName } from '../dataset/split.js';
 import type { Ratio } from './ratio.js';
-import type { AutoApproveErrorCase, ClaimStats, EvalMetrics, FieldStats } from './types.js';
+import type { AutoApproveErrorCase, ClaimStats, EvalMetrics, FieldStats, MisreadFieldStat } from './types.js';
 
 // 평가 리포트 JSON과 마크다운, 상단 재현 정보는 SPEC 6.6
 
@@ -10,6 +11,9 @@ export interface ReportMeta {
   generatedAt: string;
   gitCommit: string | null;
   dataset: {
+    // 평가셋 버전과 분할 (SPEC 6.8)
+    version: string;
+    split: SplitName;
     seed: number;
     referenceDate: string;
     scenarioCounts: Record<string, number>;
@@ -29,6 +33,13 @@ export interface ReportMeta {
 export interface EvalReport {
   meta: ReportMeta;
   metrics: EvalMetrics;
+}
+
+export const HOLDOUT_WARNING = '홀드아웃 결과입니다. 튜닝에 쓰지 않는 최종 측정이며, 이 수치를 보고 임계값, 가중치, 프롬프트를 바꾸지 않습니다(SPEC 6.8).';
+
+// 홀드아웃 리포트는 제목만 봐도 구분되게 접두어를 붙임
+export function reportTitle(base: string, split: SplitName): string {
+  return split === 'holdout' ? `[홀드아웃] ${base}` : base;
 }
 
 export function buildReport(meta: ReportMeta, metrics: EvalMetrics): EvalReport {
@@ -56,6 +67,7 @@ function metaSection(meta: ReportMeta): string {
     ['git 커밋', meta.gitCommit ?? '알 수 없음'],
     ['모드', meta.mode === 'mock' ? '모의 제공자' : '실모델'],
     ['주입', injection.seed === null ? injection.name : `${injection.name} (시드 ${injection.seed}, ${rates})`],
+    ['평가셋 버전과 분할', `${dataset.version}, ${dataset.split === 'holdout' ? '홀드아웃' : '개발용'}`],
     ['생성 시드와 기준일', `${dataset.seed}, ${dataset.referenceDate}`],
     ['데이터셋 구성 (라벨 전체)', scenarios],
     ['평가 범위', `세트 ${dataset.evaluatedSets}, 단계 ${dataset.levels.map((l) => `L${l}`).join(', ')}, claim ${dataset.claims}, 문서 ${dataset.documents}`],
@@ -99,10 +111,16 @@ function errorRows(errors: AutoApproveErrorCase[]): string[][] {
   ]);
 }
 
+function fieldDistributionRows(stats: MisreadFieldStat[]): string[][] {
+  const pairs = (record: Record<string, number>) => Object.entries(record).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k} ${v}`).join(', ');
+  return stats.map((s) => [s.documentType, s.field, String(s.claims), pairs(s.byLevel), pairs(s.byInjected)]);
+}
+
 export function renderMarkdown(report: EvalReport): string {
   const { meta, metrics } = report;
   const sections = [
     `# ${meta.title}`,
+    ...(meta.dataset.split === 'holdout' ? [`> ${HOLDOUT_WARNING}`] : []),
     '지표 정의는 docs/SPEC.md 6.5, 실행 방식은 6.6을 따릅니다. 분모가 0인 비율은 "해당 없음"으로 표시합니다.',
     '## 재현 정보',
     metaSection(meta),
@@ -116,6 +134,10 @@ export function renderMarkdown(report: EvalReport): string {
     metrics.autoApproveErrors.length === 0
       ? '없음'
       : table(['세트', '단계', '시나리오', '오류 종류', '틀린 필드 (정답 → 채택 값)', '주입'], errorRows(metrics.autoApproveErrors)),
+    '## 자동 승인 오류 필드 분포',
+    metrics.autoApproveErrorFields.length === 0
+      ? '없음'
+      : table(['문서 유형', '필드', 'claim', '단계별', '주입 종류별'], fieldDistributionRows(metrics.autoApproveErrorFields)),
   ];
   if (meta.notes.length > 0) {
     sections.push('## 참고', meta.notes.map((note) => `- ${note}`).join('\n'));

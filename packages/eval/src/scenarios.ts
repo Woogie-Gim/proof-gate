@@ -145,6 +145,79 @@ export function inject(rule: InjectableRule, base: ClaimCase, rng: Rng, config: 
   }
 }
 
+// 2차 배치 다양성 변형 (SPEC 6.2 표), 경계 케이스는 4.1 경계 규칙상 통과 또는 위반이 확정되는 값만 사용
+const BOUNDARY_MAX_DAYS = 7;
+const NEAR_LIMIT_RATIO = 0.9;
+const JUST_OVER_LIMIT_RATIO = 1.01;
+const NORMAL_VARIANT_CYCLE = 20;
+
+export const NORMAL_VARIANTS = ['NEAR_LIMIT', 'AT_LIMIT', 'NEAR_DEADLINE', 'NO_BANK_COPY', 'SMALL_AMOUNT'] as const;
+export type NormalVariant = (typeof NORMAL_VARIANTS)[number];
+
+// 2차 배치 정상 세트 순번별 변형, 주기 20 중 앞 5칸만 변형
+export function normalVariantFor(ordinal: number): NormalVariant | null {
+  return ordinal % NORMAL_VARIANT_CYCLE < NORMAL_VARIANTS.length
+    ? (NORMAL_VARIANTS[ordinal % NORMAL_VARIANT_CYCLE] as NormalVariant)
+    : null;
+}
+
+// 항목 금액을 같은 배수로 키우고 차액을 마지막 항목에 더해 합계, 청구 금액, 납부 금액을 target으로 맞춤
+function withTotal(base: ClaimCase, target: number): ClaimCase {
+  const factor = Math.max(1, Math.floor(target / sumItems(base.items)));
+  const items = base.items.map((item) => ({ ...item, amount: (item.amount ?? 0) * factor }));
+  const last = items[items.length - 1];
+  if (last === undefined) {
+    throw new Error('항목 없는 케이스는 합계 조정 불가');
+  }
+  last.amount = (last.amount ?? 0) + target - sumItems(items);
+  if (items.some((item) => (item.amount ?? 0) <= 0)) {
+    throw new Error(`합계 ${target}원으로 조정 불가`);
+  }
+  return { ...base, items, claimAmount: target, paidAmount: target };
+}
+
+// 청구일 기준 기한 시작일(청구일 - N년)에서 days만큼 이동한 진료일
+function treatmentFromDeadline(base: ClaimCase, config: GeneratorConfig, days: number): ClaimCase {
+  const treatmentDate = addDays(addYears(base.claimDate, -config.claimDeadlineYears), days);
+  return { ...base, treatmentDate, receiptTreatmentDate: treatmentDate };
+}
+
+// 위반 없는 정상 변형, NEAR_DEADLINE 0일은 기한 만료 당일이라 통과
+export function diverseNormal(variant: NormalVariant, rng: Rng, config: GeneratorConfig): ClaimCase {
+  const base = normalCase(rng, config);
+  const limit = config.autoApproveLimit;
+  switch (variant) {
+    case 'NEAR_LIMIT':
+      return withTotal(base, amount(rng, limit * NEAR_LIMIT_RATIO, limit - 10));
+    case 'AT_LIMIT':
+      return withTotal(base, limit);
+    case 'NEAR_DEADLINE':
+      return treatmentFromDeadline(base, config, rng.int(0, BOUNDARY_MAX_DAYS));
+    case 'NO_BANK_COPY':
+      return { ...base, missing: 'BANK_COPY' };
+    case 'SMALL_AMOUNT': {
+      const items = billItems(rng, 1);
+      const total = sumItems(items);
+      return { ...base, items, claimAmount: total, paidAmount: total };
+    }
+  }
+}
+
+// 2차 배치 위반 주입, 순번에 따라 경계 변형을 넣고 나머지는 1차와 같은 주입
+export function injectExpansion(rule: InjectableRule, base: ClaimCase, rng: Rng, config: GeneratorConfig, ordinal: number): Injected {
+  if (rule === 'R-02' && ordinal % 3 === 0) {
+    return { claimCase: { ...base, missing: 'CLAIM_FORM' }, variant: 'MISSING_CLAIM_FORM' };
+  }
+  if (rule === 'R-04' && ordinal % 3 === 0) {
+    return { claimCase: treatmentFromDeadline(base, config, -rng.int(1, BOUNDARY_MAX_DAYS)), variant: 'DEADLINE_JUST_EXCEEDED' };
+  }
+  if (rule === 'R-05' && ordinal % 2 === 0) {
+    const limit = config.autoApproveLimit;
+    return { claimCase: withTotal(base, amount(rng, limit + 10, limit * JUST_OVER_LIMIT_RATIO)), variant: 'JUST_OVER_LIMIT' };
+  }
+  return inject(rule, base, rng, config);
+}
+
 // 케이스를 서류 4종 필드로 펼침, 누락 서류는 제외
 export function toDocuments(setId: string, claimCase: ClaimCase): LabeledDocument[] {
   const total = sumItems(claimCase.items);

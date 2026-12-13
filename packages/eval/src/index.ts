@@ -7,3 +7,4 @@ export * from './random.js';
 export * from './reference-judge.js';
 export * from './scenarios.js';
 export * from './metrics/index.js';
+export * from './dataset/index.js';

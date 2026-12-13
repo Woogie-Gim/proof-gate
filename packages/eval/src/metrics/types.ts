@@ -68,10 +68,22 @@ export interface AutoApproveErrorCase {
   misreads: MisreadField[];
 }
 
+// 잘못된 자동 승인에서 틀린 필드의 문서 유형.필드별 집계, 신뢰도 신호 설계 입력
+export interface MisreadFieldStat {
+  documentType: string;
+  field: string;
+  // 이 필드가 틀린 채 자동 승인된 claim 수
+  claims: number;
+  byLevel: Record<string, number>;
+  // 모의 주입 종류별 건수, 주입 없이 틀린 경우는 NONE
+  byInjected: Record<string, number>;
+}
+
 export interface EvalMetrics {
   overall: { fields: FieldStats; claims: ClaimStats };
   byLevel: { level: number; fields: FieldStats; claims: ClaimStats }[];
   byDocumentType: ({ type: DocumentType } & FieldStats)[];
   byRule: RuleStats[];
   autoApproveErrors: AutoApproveErrorCase[];
+  autoApproveErrorFields: MisreadFieldStat[];
 }

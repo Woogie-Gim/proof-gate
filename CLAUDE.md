@@ -25,14 +25,15 @@ docker compose up -d      # Postgres, Redis, SeaweedFS(S3 호스트 포트 S3_HO
 pnpm --filter api dev     # API 개발 서버
 pnpm --filter web dev     # 웹 개발 서버
 pnpm --filter eval generate -- --seed 42  # 합성 청구 세트 정답 라벨 생성 (packages/eval/out)
-pnpm --filter eval render -- --seed 42    # 서류 PNG와 PDF 열화 3단계 렌더 (out/render, --limit으로 세트 수 제한)
+pnpm --filter eval render -- --seed 42    # 서류 PNG와 PDF 열화 3단계 증분 렌더 (out/render, 새 세트와 라벨이 바뀐 세트만, --clean은 전체, --limit으로 세트 수 제한)
+pnpm --filter eval split -- --seed 42     # 개발용, 홀드아웃 분할 매니페스트 생성 (packages/eval/datasets/{버전}.json, 커밋 대상, 같은 버전 덮어쓰기 금지, --check는 확인만)
 pnpm --filter eval test:render            # Playwright Chromium이 필요한 렌더 테스트 (CI 제외, 브라우저 없으면 건너뜀)
 pnpm run check            # CI와 같은 순서로 generate, validate, typecheck, lint, test
 pnpm --filter api db:migrate  # Prisma 마이그레이션 생성과 적용
 pnpm --filter api db:check    # DB 연결과 멱등 제약 확인
 pnpm --filter api s3:check    # S3 버킷 접근과 업로드, 다운로드 왕복 확인
 pnpm --filter api flow:check -- --per-scenario 2 --level 2  # 렌더 PNG 업로드부터 분기까지 모의 응답 통합 확인, 오류 주입 없음과 있음, 중복 재사용 (로컬 인프라와 렌더 결과 필요, check 제외, 파이프라인 테이블을 비움)
-pnpm --filter api eval:run -- --stress --docs  # SPEC 6.5 지표 평가 리포트, 기본은 모의 응답 주입 없음과 있음(종류별 0.03), --stress는 0.15 실행 추가, 전 세트 L1~L3 (로컬 인프라와 렌더 결과 필요, check 제외, 파이프라인 테이블을 비움, --docs로 docs/eval에 요약 저장)
+pnpm --filter api eval:run -- --stress --docs  # SPEC 6.5 지표 평가 리포트, 기본은 개발용 분할(--split holdout은 최종 리포트 전용)과 모의 응답 주입 없음과 있음(종류별 0.03), --stress는 0.15 실행 추가, 분할 전 세트 L1~L3 (로컬 인프라와 렌더 결과 필요, check 제외, 파이프라인 테이블을 비움, --docs로 docs/eval에 요약 저장)
 pnpm --filter api eval:run -- --mode real --levels 1 --limit 2  # 실모델 평가 (ANTHROPIC_API_KEY 필요, 예상 비용이 한도 안일 때만 실행, --dry-run은 추정만, check와 CI 제외)
 pnpm --filter api eval:real   # 실모델 소규모 수동 평가 (ANTHROPIC_API_KEY와 로컬 Postgres, 렌더 결과 필요, 실행 전 예상 비용 표시, check와 CI 제외)
 pnpm --filter api flow:real   # 실모델 워커로 업로드부터 분기까지 확인 (ANTHROPIC_API_KEY와 로컬 인프라, 렌더 결과 필요, 실행 전 예상 비용 표시, 파이프라인 테이블을 비움, check와 CI 제외)

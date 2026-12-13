@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { type Browser, chromium } from 'playwright';
 import sharp from 'sharp';
 import { documentTypeSchema } from '@proofgate/schema';
 import { z } from 'zod';
+import { labelHash } from '../dataset/hash.js';
 import type { ClaimSetLabel, LabeledDocument } from '../label-schema.js';
 import { applyDegradation, DEGRADATION_LEVELS, degradationParams, degradationParamsSchema } from './degrade.js';
 import { renderPath } from './paths.js';
@@ -22,6 +24,9 @@ export const renderedFileSchema = z.object({
   width: z.int().positive(),
   height: z.int().positive(),
   params: degradationParamsSchema,
+  // 증분 렌더 판단용 라벨 해시와 PNG 바이트 해시, 이전 형식 manifest에는 없음
+  labelHash: z.string().optional(),
+  pngSha256: z.string().optional(),
 });
 export type RenderedFile = z.infer<typeof renderedFileSchema>;
 
@@ -78,7 +83,17 @@ async function renderDocument(browser: Browser, setId: string, doc: LabeledDocum
       await save(options.outDir, pdfPath, pdf);
 
       const { width, height } = await sharp(png).metadata();
-      results.push({ docId: doc.docId, type: doc.fields.type, png: pngPath, pdf: pdfPath, width, height, params });
+      results.push({
+        docId: doc.docId,
+        type: doc.fields.type,
+        png: pngPath,
+        pdf: pdfPath,
+        width,
+        height,
+        params,
+        labelHash: labelHash(doc),
+        pngSha256: createHash('sha256').update(png).digest('hex'),
+      });
     }
   } finally {
     await context.close();

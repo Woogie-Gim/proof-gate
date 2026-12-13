@@ -7,6 +7,7 @@ import { referenceViolations } from './reference-judge.js';
 
 const LIMIT = 1_000_000;
 const DEADLINE_YEARS = 3;
+const NO_EXPANSION = { normalCount: 0, perViolationCount: 0 };
 
 describe('generateDataset 결정성', () => {
   it('같은 시드는 같은 결과', () => {
@@ -27,8 +28,8 @@ describe('generateDataset 결정성', () => {
     const fieldsOf = (sets: ClaimSetLabel[], scenario: string) =>
       sets.filter((s) => s.scenario === scenario).map((s) => s.documents.map((d) => d.fields));
 
-    const small = generateDataset({ seed: 7, normalCount: 5 });
-    const large = generateDataset({ seed: 7, normalCount: 15 });
+    const small = generateDataset({ seed: 7, normalCount: 5, expansion: NO_EXPANSION });
+    const large = generateDataset({ seed: 7, normalCount: 15, expansion: NO_EXPANSION });
 
     for (const rule of ['R-01', 'R-02', 'R-04', 'R-05', 'R-06', 'R-07', 'R-08', 'R-09']) {
       expect(fieldsOf(large.sets, rule)).toEqual(fieldsOf(small.sets, rule));
@@ -40,7 +41,7 @@ describe('generateDataset 라벨', () => {
   const seeds = Array.from({ length: 20 }, (_, i) => i + 1);
 
   it('구성과 매니페스트 개수 일치', () => {
-    const { manifest, sets } = generateDataset({ seed: 42, normalCount: 10, perViolationCount: 2 });
+    const { manifest, sets } = generateDataset({ seed: 42, normalCount: 10, perViolationCount: 2, expansion: NO_EXPANSION });
 
     expect(sets).toHaveLength(10 + 9 * 2);
     expect(manifest.setCount).toBe(sets.length);
@@ -87,7 +88,10 @@ describe('generateDataset 라벨', () => {
       if (fieldOf(set, 'RECEIPT', 'treatmentDate') !== undefined && fieldOf(set, 'ITEMIZED_BILL', 'treatmentDate') !== undefined) {
         expect(fieldOf(set, 'RECEIPT', 'treatmentDate')).toBe(fieldOf(set, 'ITEMIZED_BILL', 'treatmentDate'));
       }
-      expect(fieldOf(set, 'BANK_COPY', 'accountHolder')).toBe(fieldOf(set, 'CLAIM_FORM', 'accountHolder'));
+      // 통장 사본 없음(NO_BANK_COPY)이나 청구서 누락(MISSING_CLAIM_FORM)은 비교 대상 없음
+      if (fieldOf(set, 'BANK_COPY', 'accountHolder') !== undefined && fieldOf(set, 'CLAIM_FORM', 'accountHolder') !== undefined) {
+        expect(fieldOf(set, 'BANK_COPY', 'accountHolder')).toBe(fieldOf(set, 'CLAIM_FORM', 'accountHolder'));
+      }
     }
   });
 
@@ -103,7 +107,7 @@ describe('generateDataset 라벨', () => {
   });
 
   it('R-02와 R-04는 변형 두 가지가 모두 생성됨', () => {
-    const { sets } = generateDataset({ seed: 42, perViolationCount: 10 });
+    const { sets } = generateDataset({ seed: 42, perViolationCount: 10, expansion: NO_EXPANSION });
     const variants = (rule: string) => new Set(sets.filter((s) => s.scenario === rule).map((s) => s.variant));
 
     expect(variants('R-02')).toEqual(new Set(['MISSING_ITEMIZED_BILL', 'MISSING_RECEIPT']));
@@ -122,6 +126,59 @@ describe('generateDataset 라벨', () => {
         if ('hospital' in fields) expect(fields.hospital).toMatch(hospital);
       }
     }
+  });
+});
+
+describe('generateDataset 2차 배치', () => {
+  const { sets } = generateDataset({ seed: 42 });
+  const fieldsOf = (set: ClaimSetLabel, type: string): Record<string, unknown> | undefined =>
+    set.documents.find((d) => d.fields.type === type)?.fields;
+
+  it('기본 설정은 정상 150, 규칙별 10, 2차 배치는 set-0048부터', () => {
+    expect(sets).toHaveLength(240);
+    expect(sets.filter((s) => s.scenario === 'NORMAL')).toHaveLength(150);
+    expect(sets[47]?.setId).toBe('set-0048');
+  });
+
+  it.each([1, 7, 42])('seed %i: 2차 배치를 붙여도 1차 배치 세트는 바이트까지 동일', (seed) => {
+    const first = generateDataset({ seed, expansion: NO_EXPANSION });
+    const full = generateDataset({ seed });
+
+    expect(JSON.stringify(full.sets.slice(0, first.sets.length))).toBe(JSON.stringify(first.sets));
+  });
+
+  it('변형 배정이 SPEC 6.2 표와 같음', () => {
+    const count = (scenario: string, variant: string) => sets.filter((s) => s.scenario === scenario && s.variant === variant).length;
+
+    for (const variant of ['NEAR_LIMIT', 'AT_LIMIT', 'NEAR_DEADLINE', 'NO_BANK_COPY', 'SMALL_AMOUNT']) {
+      expect(count('NORMAL', variant)).toBe(7);
+    }
+    expect(count('R-02', 'MISSING_CLAIM_FORM')).toBe(3);
+    expect(count('R-04', 'DEADLINE_JUST_EXCEEDED')).toBe(3);
+    expect(count('R-05', 'JUST_OVER_LIMIT')).toBe(4);
+  });
+
+  it('경계 변형 값이 경계 안쪽 또는 바로 바깥', () => {
+    const claimAmount = (set: ClaimSetLabel) => fieldsOf(set, 'CLAIM_FORM')?.claimAmount as number;
+    const byVariant = (variant: string) => sets.filter((s) => s.variant === variant);
+
+    for (const set of byVariant('AT_LIMIT')) expect(claimAmount(set)).toBe(LIMIT);
+    for (const set of byVariant('NEAR_LIMIT')) {
+      expect(claimAmount(set)).toBeGreaterThanOrEqual(LIMIT * 0.9);
+      expect(claimAmount(set)).toBeLessThan(LIMIT);
+    }
+    for (const set of byVariant('JUST_OVER_LIMIT')) {
+      expect(claimAmount(set)).toBeGreaterThan(LIMIT);
+      expect(claimAmount(set)).toBeLessThanOrEqual(LIMIT * 1.01);
+    }
+    for (const set of [...byVariant('AT_LIMIT'), ...byVariant('NEAR_LIMIT'), ...byVariant('JUST_OVER_LIMIT')]) {
+      const items = fieldsOf(set, 'ITEMIZED_BILL')?.items as { amount: number }[];
+      expect(items.reduce((sum, item) => sum + item.amount, 0)).toBe(claimAmount(set));
+      expect(fieldsOf(set, 'RECEIPT')?.paidAmount).toBe(claimAmount(set));
+    }
+    for (const set of byVariant('NO_BANK_COPY')) expect(fieldsOf(set, 'BANK_COPY')).toBeUndefined();
+    for (const set of byVariant('MISSING_CLAIM_FORM')) expect(fieldsOf(set, 'CLAIM_FORM')).toBeUndefined();
+    for (const set of byVariant('SMALL_AMOUNT')) expect(fieldsOf(set, 'ITEMIZED_BILL')?.items).toHaveLength(1);
   });
 });
 

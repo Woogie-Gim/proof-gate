@@ -1,18 +1,29 @@
 import { type ChildProcess, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
+  assertInSplit,
   buildReport,
   type ClaimSetLabel,
+  claimSetLabelSchema,
   computeMetrics,
+  type DatasetManifest,
   datasetManifestSchema,
+  DatasetVersionError,
   type EvalCase,
   type EvalReport,
+  HOLDOUT_WARNING,
+  manifestMismatches,
   renderMarkdown,
   type ReportMeta,
+  reportTitle,
   scriptArgs,
+  selectSplit,
+  type SplitManifest,
+  splitManifestSchema,
+  splitNameSchema,
 } from '@proofgate/eval';
 import { documentTypeSchema } from '@proofgate/schema';
 import { config } from 'dotenv';
@@ -53,6 +64,7 @@ import {
 // 로컬 Postgres, Redis, SeaweedFS와 렌더 결과가 필요하고 파이프라인 테이블을 비우므로 pnpm run check와 CI에는 넣지 않음
 // 예: pnpm --filter api eval:run -- --docs
 //     pnpm --filter api eval:run -- --stress --docs
+//     pnpm --filter api eval:run -- --split holdout --docs   (최종 리포트 전용, SPEC 6.8)
 //     pnpm --filter api eval:run -- --mode real --levels 1 --per-scenario 1 --limit 2 --dry-run
 
 config({ path: ['../../.env', '.env'], quiet: true });
@@ -61,6 +73,7 @@ const { values } = parseArgs({
   args: scriptArgs(),
   options: {
     mode: { type: 'string', default: 'mock' },
+    split: { type: 'string', default: 'dev' },
     levels: { type: 'string' },
     sets: { type: 'string' },
     'per-scenario': { type: 'string' },
@@ -76,6 +89,8 @@ const { values } = parseArgs({
 });
 
 const MODE = z.enum(['mock', 'real']).parse(values.mode);
+const SPLIT = splitNameSchema.parse(values.split);
+const DATASETS_DIR = join(REPO_ROOT, 'packages/eval/datasets');
 const LEVELS = z.array(z.coerce.number().int().min(1).max(3)).min(1).parse((values.levels ?? (MODE === 'mock' ? '1,2,3' : '1')).split(','));
 const PER_SCENARIO = values['per-scenario'] === undefined ? (MODE === 'real' ? 1 : undefined) : z.coerce.number().int().positive().parse(values['per-scenario']);
 const LIMIT = values.limit === undefined ? (MODE === 'real' ? 2 : undefined) : z.coerce.number().int().positive().parse(values.limit);
@@ -106,8 +121,32 @@ function printSetupGuide(): void {
 비용 상한: LLM_MONTHLY_BUDGET_USD(월), EVAL_RUN_BUDGET_USD(이번 실행 상한)`);
 }
 
-// --sets, --per-scenario, --limit 순으로 대상 세트를 고르고 R-03 원 세트를 보조로 추가
-function selectSets(all: ClaimSetLabel[]): Selection {
+// 현재 라벨 전체와 일치하는 커밋된 분할 매니페스트, 없으면 평가하지 않음 (SPEC 6.8)
+async function loadSplitManifest(manifest: DatasetManifest): Promise<SplitManifest> {
+  const labelsDir = join(EVAL_OUT, 'labels');
+  const files = (await readdir(labelsDir)).filter((name) => name.endsWith('.json')).sort();
+  const sets = await Promise.all(files.map(async (name) => claimSetLabelSchema.parse(JSON.parse(await readFile(join(labelsDir, name), 'utf8')))));
+  const dataset = { manifest, sets };
+  const candidates = existsSync(DATASETS_DIR) ? (await readdir(DATASETS_DIR)).filter((name) => name.endsWith('.json')).sort() : [];
+  const reasons: string[] = [];
+  for (const name of candidates) {
+    const candidate = splitManifestSchema.parse(JSON.parse(await readFile(join(DATASETS_DIR, name), 'utf8')));
+    const problems = manifestMismatches(candidate, dataset);
+    if (problems.length === 0) return candidate;
+    reasons.push(`${name}: ${problems[0] ?? ''}`);
+  }
+  throw new DatasetVersionError(
+    `현재 라벨(${sets.length}세트)과 일치하는 분할 매니페스트가 packages/eval/datasets에 없음. 생성기나 규칙이 바뀌었으면 pnpm --filter eval split -- --seed ${manifest.config.seed}로 새 버전을 만들고 커밋하세요. ${reasons.join(' / ')}`,
+  );
+}
+
+// 분할 안에서 --sets, --per-scenario, --limit 순으로 대상 세트를 고르고 R-03 원 세트를 보조로 추가
+function selectSets(rendered: ClaimSetLabel[], splitManifest: SplitManifest): Selection {
+  if (values.sets !== undefined) {
+    assertInSplit(values.sets.split(',').map((id) => id.trim()), splitManifest, SPLIT);
+  }
+  // R-03 원 세트는 분할에서 같은 쪽이므로 분할 안에서 찾음
+  const all = selectSplit(rendered, splitManifest, SPLIT);
   let picked = all;
   if (values.sets !== undefined) {
     const requested = values.sets.split(',').map((id) => id.trim());
@@ -215,7 +254,7 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   const markdown = renderMarkdown(report);
   const dir = join(EVAL_OUT, 'eval');
   await mkdir(dir, { recursive: true });
-  const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${run.key}`);
+  const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${SPLIT}-${run.key}`);
   await writeFile(`${base}.json`, `${JSON.stringify(report, null, 2)}\n`);
   await writeFile(`${base}.md`, markdown);
   // 부분 집합 재계산용 claim 단위 원자료
@@ -224,7 +263,7 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   if (values.docs) {
     const docsDir = join(REPO_ROOT, DOCS_EVAL_DIR);
     await mkdir(docsDir, { recursive: true });
-    const docsPath = join(docsDir, `${MODE}-${run.key}.md`);
+    const docsPath = join(docsDir, `${SPLIT === 'holdout' ? 'holdout-' : ''}${MODE}-${run.key}.md`);
     await writeFile(docsPath, markdown);
     console.log(`  커밋용 요약: ${docsPath}`);
   }
@@ -254,16 +293,23 @@ async function main(): Promise<void> {
   const manifestPath = join(EVAL_OUT, 'manifest.json');
   if (!existsSync(manifestPath)) throw new Error('라벨 manifest 없음, pnpm --filter eval generate -- --seed 42 먼저 실행');
   const manifest = datasetManifestSchema.parse(JSON.parse(await readFile(manifestPath, 'utf8')));
+  const splitManifest = await loadSplitManifest(manifest);
 
   const ctx = createFlowContext(PORT, 'eval:run');
   try {
     const allLabels = await Promise.all((await readRenderedSetIds()).map(readLabel));
-    const { labels, auxiliary } = selectSets(allLabels);
+    const { labels, auxiliary } = selectSets(allLabels, splitManifest);
+    if (labels.length === 0) throw new Error(`${SPLIT} 분할에 렌더된 세트가 없음`);
+    const splitTotal = splitManifest.sets.filter((set) => set.split === SPLIT).length;
+    const renderedInSplit = selectSplit(allLabels, splitManifest, SPLIT).length;
+    if (renderedInSplit < splitTotal) console.log(`주의: ${SPLIT} 분할 ${splitTotal}세트 중 ${renderedInSplit}세트만 렌더됨`);
     const setsByLevel = new Map<number, SetInput[]>();
     for (const level of LEVELS) {
       setsByLevel.set(level, await Promise.all(labels.map((label) => loadSetFiles(label, level))));
     }
     const allSets = [...setsByLevel.values()].flat();
+    console.log(`평가셋 ${splitManifest.version}, 분할 ${SPLIT === 'holdout' ? '홀드아웃' : '개발용'}`);
+    if (SPLIT === 'holdout') console.log(HOLDOUT_WARNING);
     console.log(`모드 ${MODE}, 세트 ${labels.length - auxiliary.size} (+보조 ${auxiliary.size}), 단계 ${LEVELS.map((l) => `L${l}`).join(', ')}`);
 
     let runs: EvalRun[];
@@ -342,7 +388,7 @@ async function main(): Promise<void> {
         notes.push('주입 비율은 문서마다 종류별 독립 확률이며, 형식 위반은 한 회차의 두 시도가 모두 실패한 경우만 주입으로 셉니다.');
       }
       const meta: ReportMeta = {
-        title: `평가 리포트 (${MODE === 'mock' ? '모의' : '실모델'}, ${run.name})`,
+        title: reportTitle(`평가 리포트 (${MODE === 'mock' ? '모의' : '실모델'}, ${SPLIT === 'holdout' ? '홀드아웃' : '개발용'}, ${run.name})`, SPLIT),
         mode: MODE,
         injection: {
           name: run.name,
@@ -352,6 +398,8 @@ async function main(): Promise<void> {
         generatedAt: new Date().toISOString(),
         gitCommit: commit,
         dataset: {
+          version: splitManifest.version,
+          split: SPLIT,
           seed: manifest.config.seed,
           referenceDate: manifest.config.referenceDate,
           scenarioCounts: manifest.scenarioCounts,

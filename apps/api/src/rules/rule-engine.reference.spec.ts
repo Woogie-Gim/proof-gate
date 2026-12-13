@@ -33,15 +33,17 @@ describe('규칙 엔진과 참조 판정기 대조', () => {
     expect(mismatches).toEqual([]);
   });
 
-  it.each(SEEDS)('seed %i: 정상 세트는 R-08, R-09를 판정하고 모두 통과', (seed) => {
+  it.each(SEEDS)('seed %i: 정상 세트는 R-08, R-09를 판정하고 모두 통과 (통장 사본 없는 세트의 R-09는 판정 불가)', (seed) => {
     const { sets } = generateDataset({ seed });
     const normals = sets.filter((set) => set.scenario === 'NORMAL');
     const checks = normals.flatMap((set) =>
       evaluateClaim({ documents: toRuleDocuments(set), priorDocuments: [] }, CONFIG)
         .filter((check) => check.ruleId === 'R-08' || check.ruleId === 'R-09')
-        .map((check) => ({ setId: set.setId, ruleId: check.ruleId, applicable: check.applicable, passed: check.passed })));
+        .map((check) => ({ setId: set.setId, variant: set.variant, ruleId: check.ruleId, applicable: check.applicable, passed: check.passed })));
+    const noBankCopy = (check: { variant: string | null; ruleId: string }) => check.variant === 'NO_BANK_COPY' && check.ruleId === 'R-09';
     expect(normals.length).toBeGreaterThan(0);
-    expect(checks.filter((check) => !check.applicable || !check.passed)).toEqual([]);
+    expect(checks.filter((check) => !noBankCopy(check) && (!check.applicable || !check.passed))).toEqual([]);
+    expect(checks.filter(noBankCopy).every((check) => !check.applicable)).toBe(true);
     expect(checks).toHaveLength(normals.length * 2);
   });
 

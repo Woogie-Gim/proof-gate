@@ -2,7 +2,7 @@ import { DOCUMENT_TYPES, type DocumentType } from '@proofgate/schema';
 import { RULE_IDS } from '../label-schema.js';
 import { compareFields, type FieldMatch } from './field-compare.js';
 import { ratio, ratioOf } from './ratio.js';
-import type { AutoApproveErrorCase, AutoApproveErrorKind, ClaimStats, EvalCase, EvalMetrics, FieldStats, MisreadField, RuleStats } from './types.js';
+import type { AutoApproveErrorCase, AutoApproveErrorKind, ClaimStats, EvalCase, EvalMetrics, FieldStats, MisreadField, MisreadFieldStat, RuleStats } from './types.js';
 
 // 정답 라벨과 파이프라인 최종 결과로 SPEC 6.5 지표 계산, 순수 함수
 
@@ -109,5 +109,26 @@ export function computeMetrics(cases: readonly EvalCase[]): EvalMetrics {
     byDocumentType: DOCUMENT_TYPES.map((type) => ({ type, ...fieldStats(documents.filter((doc) => doc.type === type)) })),
     byRule: ruleStats(scored),
     autoApproveErrors,
+    autoApproveErrorFields: misreadFieldDistribution(autoApproveErrors),
   };
+}
+
+// 잘못된 자동 승인의 틀린 필드를 문서 유형.필드별로 집계, claim 수 내림차순
+export function misreadFieldDistribution(errors: readonly AutoApproveErrorCase[]): MisreadFieldStat[] {
+  const stats = new Map<string, MisreadFieldStat>();
+  const bump = (record: Record<string, number>, key: string) => {
+    record[key] = (record[key] ?? 0) + 1;
+  };
+  for (const error of errors) {
+    for (const misread of error.misreads) {
+      const documentType = misread.docId.replace(/^set-\d{4}-/, '');
+      const key = `${documentType}.${misread.field}`;
+      const stat = stats.get(key) ?? { documentType, field: misread.field, claims: 0, byLevel: {}, byInjected: {} };
+      stat.claims += 1;
+      bump(stat.byLevel, `L${error.level}`);
+      for (const kind of misread.injected.length > 0 ? misread.injected : ['NONE']) bump(stat.byInjected, kind);
+      stats.set(key, stat);
+    }
+  }
+  return [...stats.values()].sort((a, b) => b.claims - a.claims || `${a.documentType}.${a.field}`.localeCompare(`${b.documentType}.${b.field}`));
 }

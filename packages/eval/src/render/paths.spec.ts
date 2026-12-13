@@ -44,11 +44,8 @@ describe('renderPath', () => {
 
   it('이름, 기관명, 계좌번호가 경로에 들어가지 않음', () => {
     expect(nameValues.size).toBeGreaterThan(0);
-    for (const path of paths) {
-      for (const value of nameValues) {
-        expect(path).not.toContain(value);
-      }
-    }
+    const leaked = paths.filter((path) => [...nameValues].some((value) => path.includes(value)));
+    expect(leaked).toEqual([]);
   });
 
   it('규칙 밖 세트 ID는 거부', () => {

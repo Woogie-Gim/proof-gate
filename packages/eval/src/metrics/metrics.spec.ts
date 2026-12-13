@@ -1,10 +1,10 @@
 import type { ClaimForm, Receipt } from '@proofgate/schema';
 import { describe, expect, it } from 'vitest';
 import type { ClaimSetLabel, RuleId, Scenario } from '../label-schema.js';
-import { computeMetrics } from './compute.js';
+import { computeMetrics, misreadFieldDistribution } from './compute.js';
 import { compareFields, sameValue } from './field-compare.js';
 import { NOT_APPLICABLE, ratio } from './ratio.js';
-import { buildReport, renderMarkdown, type ReportMeta } from './report.js';
+import { HOLDOUT_WARNING, buildReport, renderMarkdown, reportTitle, type ReportMeta } from './report.js';
 import type { EvalCase, EvalDocument, Route } from './types.js';
 
 // 청구서 4필드 + 영수증 4필드, claim당 8필드인 손계산용 입력
@@ -211,7 +211,7 @@ describe('renderMarkdown', () => {
     injection: { name: '주입 없음', seed: null, rates: {} },
     generatedAt: '2026-12-11T00:00:00.000Z',
     gitCommit: 'abc1234',
-    dataset: { seed: 42, referenceDate: '2026-11-30', scenarioCounts: { NORMAL: 1 }, evaluatedSets: 1, claims: 1, documents: 2, levels: [1], auxiliarySets: [] },
+    dataset: { version: 'seed42-n1-00000000', split: 'dev', seed: 42, referenceDate: '2026-11-30', scenarioCounts: { NORMAL: 1 }, evaluatedSets: 1, claims: 1, documents: 2, levels: [1], auxiliarySets: [] },
     model: { id: 'mock', promptVersions: { classify: 'mock-v1', extract: 'mock-v1' } },
     rules: { claimDeadlineYears: 3, autoApproveLimit: 1_000_000 },
     confidenceThreshold: 0.8,
@@ -230,5 +230,36 @@ describe('renderMarkdown', () => {
   it('잘못된 자동 승인 표에 틀린 필드와 주입 종류 표시', () => {
     const markdown = renderMarkdown(buildReport(meta, computeMetrics(cases)));
     expect(markdown).toContain('| set-0004 | L1 | R-06 | 위반 놓침, 값 오독 | CLAIM_FORM.claimAmount: 48000 → 84000 | valueChange |');
+    expect(markdown).toContain('| CLAIM_FORM | claimAmount | 1 | L1 1 | valueChange 1 |');
+    expect(markdown).toContain('| 평가셋 버전과 분할 | seed42-n1-00000000, 개발용 |');
+    expect(markdown).not.toContain(HOLDOUT_WARNING);
+  });
+
+  it('홀드아웃 리포트는 제목 접두어와 경고 표시', () => {
+    const holdoutMeta: ReportMeta = { ...meta, title: reportTitle('테스트 리포트', 'holdout'), dataset: { ...meta.dataset, split: 'holdout' } };
+    const markdown = renderMarkdown(buildReport(holdoutMeta, computeMetrics(cases)));
+    expect(markdown.startsWith('# [홀드아웃] 테스트 리포트')).toBe(true);
+    expect(markdown).toContain(`> ${HOLDOUT_WARNING}`);
+    expect(markdown).toContain('홀드아웃');
+  });
+});
+
+describe('misreadFieldDistribution', () => {
+  const misread = (docId: string, field: string, injected: string[]) => ({ docId, field, expected: 1, actual: 2, ok: false, isNull: false, injected });
+
+  it('문서 유형.필드별 claim 수, 단계별, 주입 종류별 집계 (주입 없음은 NONE)', () => {
+    const stats = misreadFieldDistribution([
+      { setId: 'set-0001', level: 1, scenario: 'NORMAL', kinds: ['VALUE_MISREAD'], violations: [], misreads: [misread('set-0001-RECEIPT', 'paidAmount', ['valueChange'])] },
+      { setId: 'set-0002', level: 3, scenario: 'NORMAL', kinds: ['VALUE_MISREAD'], violations: [], misreads: [misread('set-0002-RECEIPT', 'paidAmount', []), misread('set-0002-BANK_COPY', 'maskedAccountNumber', ['valueChange'])] },
+    ]);
+
+    expect(stats).toEqual([
+      { documentType: 'RECEIPT', field: 'paidAmount', claims: 2, byLevel: { L1: 1, L3: 1 }, byInjected: { valueChange: 1, NONE: 1 } },
+      { documentType: 'BANK_COPY', field: 'maskedAccountNumber', claims: 1, byLevel: { L3: 1 }, byInjected: { valueChange: 1 } },
+    ]);
+  });
+
+  it('오류가 없으면 빈 배열', () => {
+    expect(misreadFieldDistribution([])).toEqual([]);
   });
 });
