@@ -30,6 +30,12 @@ export interface ReportMeta {
   notes: string[];
   // 저장된 claim 원자료로 현재 지표 정의에 맞춰 다시 계산한 시각 (SPEC 6.6 재집계)
   recomputedAt?: string;
+  // 실모델 표본 매니페스트와 한도 맞춤 결과 (SPEC 6.6)
+  sample?: { name: string; total: number; used: number; excluded: string[] };
+  // 실모델 호출 지연과 claim 처리 시간, 단위 ms
+  latency?: { callAvgMs: number; callP95Ms: number; callMaxMs: number; claimAvgMs: number; claimMaxMs: number };
+  // 실모델 단위 비용
+  unitCost?: { perDocumentUsd: number; perClaimUsd: number };
 }
 
 export interface EvalReport {
@@ -53,18 +59,19 @@ function cell(value: unknown): string {
   return text.replace(/\|/g, '\\|').replace(/\n/g, ' ');
 }
 
-function table(header: string[], rows: string[][]): string {
+export function markdownTable(header: string[], rows: string[][]): string {
   const line = (cells: string[]) => `| ${cells.map(cell).join(' | ')} |`;
   return [line(header), line(header.map(() => '---')), ...rows.map(line)].join('\n');
 }
 
 const usd = (value: number) => `$${value.toFixed(6)}`;
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}초`;
 
 function metaSection(meta: ReportMeta): string {
   const { dataset, injection } = meta;
   const rates = Object.entries(injection.rates).map(([kind, rate]) => `${kind} ${rate}`).join(', ');
   const scenarios = Object.entries(dataset.scenarioCounts).map(([scenario, count]) => `${scenario} ${count}`).join(', ');
-  return table(['항목', '값'], [
+  return markdownTable(['항목', '값'], [
     ['실행 시각', meta.generatedAt],
     ...(meta.recomputedAt === undefined ? [] : [['재집계 시각 (현재 지표 정의)', meta.recomputedAt]]),
     ['git 커밋', meta.gitCommit ?? '알 수 없음'],
@@ -80,6 +87,16 @@ function metaSection(meta: ReportMeta): string {
     ['규칙 설정', `청구 기한 ${meta.rules.claimDeadlineYears}년, 자동 승인 한도 ${meta.rules.autoApproveLimit.toLocaleString('en-US')}원`],
     ['신뢰도 임계값', String(meta.confidenceThreshold)],
     ['비용', `실비 ${usd(meta.cost.actualUsd)}, 모델 호출 ${meta.cost.llmCalls}건, 예상 최대 ${meta.cost.estimateMaxUsd === null ? '해당 없음' : usd(meta.cost.estimateMaxUsd)}`],
+    ...(meta.unitCost === undefined ? [] : [['단위 비용', `문서당 ${usd(meta.unitCost.perDocumentUsd)}, claim당 ${usd(meta.unitCost.perClaimUsd)}`]]),
+    ...(meta.latency === undefined
+      ? []
+      : [[
+          '지연 시간',
+          `호출 평균 ${seconds(meta.latency.callAvgMs)}, p95 ${seconds(meta.latency.callP95Ms)}, 최대 ${seconds(meta.latency.callMaxMs)}; claim 처리 평균 ${seconds(meta.latency.claimAvgMs)}, 최대 ${seconds(meta.latency.claimMaxMs)}`,
+        ]]),
+    ...(meta.sample === undefined
+      ? []
+      : [['실모델 표본', `${meta.sample.name}, ${meta.sample.total}세트 중 앞 ${meta.sample.used}세트 실행${meta.sample.excluded.length > 0 ? ` (한도 맞춤으로 ${meta.sample.excluded.length}세트 제외)` : ''}`]]),
   ]);
 }
 
@@ -88,7 +105,7 @@ function summarySection(metrics: EvalMetrics): string {
   const claimRow = (name: string, target: string, pick: (stats: ClaimStats) => Ratio | number) =>
     [name, ...columns.map((c) => { const v = pick(c.claims); return typeof v === 'number' ? String(v) : v.display; }), target];
   const fieldRow = (name: string, target: string, pick: (stats: FieldStats) => Ratio) => [name, ...columns.map((c) => pick(c.fields).display), target];
-  return table(['지표', ...columns.map((c) => c.label), '목표 (가안)'], [
+  return markdownTable(['지표', ...columns.map((c) => c.label), '목표 (가안)'], [
     claimRow('평가 claim 수', '-', (s) => s.claims),
     claimRow('자동 처리율 (정상 claim 기준)', '70% 이상', (s) => s.autoProcessingNormal),
     claimRow('자동 처리율 (전체 claim 기준)', '-', (s) => s.autoProcessing),
@@ -135,21 +152,21 @@ export function renderMarkdown(report: EvalReport): string {
     '## 요약',
     summarySection(metrics),
     '## 문서 유형별',
-    table(['유형', '문서', '분류 정확도', '필드 정확도', 'null 비율'], metrics.byDocumentType.map((t) => [t.type, String(t.documents), t.classification.display, t.accuracy.display, t.nullRate.display])),
+    markdownTable(['유형', '문서', '분류 정확도', '필드 정확도', 'null 비율'], metrics.byDocumentType.map((t) => [t.type, String(t.documents), t.classification.display, t.accuracy.display, t.nullRate.display])),
     '## 규칙별 탐지',
-    table(['규칙', '분기 탐지율 (NEEDS_REVIEW)', '사유 일치율 (사유에 규칙 ID)'], metrics.byRule.map((r) => [r.ruleId, r.routed.display, r.reasonMatched.display])),
+    markdownTable(['규칙', '분기 탐지율 (NEEDS_REVIEW)', '사유 일치율 (사유에 규칙 ID)'], metrics.byRule.map((r) => [r.ruleId, r.routed.display, r.reasonMatched.display])),
     '## 잘못된 자동 승인',
     metrics.autoApproveErrors.length === 0
       ? '없음'
-      : table(['세트', '단계', '시나리오', '오류 종류', '틀린 필드 (정답 → 채택 값)', '주입'], errorRows(metrics.autoApproveErrors)),
+      : markdownTable(['세트', '단계', '시나리오', '오류 종류', '틀린 필드 (정답 → 채택 값)', '주입'], errorRows(metrics.autoApproveErrors)),
     '## 비핵심 필드만 틀린 자동 승인 (자동 승인 오류 아님)',
     metrics.nonCoreMisreads.length === 0
       ? '없음'
-      : table(['세트', '단계', '시나리오', '오류 종류', '틀린 필드 (정답 → 채택 값)', '주입'], errorRows(metrics.nonCoreMisreads)),
+      : markdownTable(['세트', '단계', '시나리오', '오류 종류', '틀린 필드 (정답 → 채택 값)', '주입'], errorRows(metrics.nonCoreMisreads)),
     '## 자동 승인 claim의 틀린 필드 분포',
     metrics.autoApproveErrorFields.length === 0
       ? '없음'
-      : table(['문서 유형', '필드', '구분', 'claim', '단계별', '주입 종류별'], fieldDistributionRows(metrics.autoApproveErrorFields)),
+      : markdownTable(['문서 유형', '필드', '구분', 'claim', '단계별', '주입 종류별'], fieldDistributionRows(metrics.autoApproveErrorFields)),
   ];
   if (meta.notes.length > 0) {
     sections.push('## 참고', meta.notes.map((note) => `- ${note}`).join('\n'));

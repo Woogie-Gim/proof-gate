@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { scriptArgs } from './cli-args.js';
 import { parseEvalCases } from './metrics/case-schema.js';
+import { analyzeRealRun, renderAnalysisMarkdown } from './metrics/analysis.js';
 import { computeMetrics } from './metrics/compute.js';
 import { buildReport, renderMarkdown, type ReportMeta } from './metrics/report.js';
 
@@ -21,6 +22,7 @@ const { values, positionals } = parseArgs({
 
 // pnpm --filter eval은 패키지 폴더에서 실행
 const DOCS_EVAL_DIR = resolve('../../docs/eval');
+const REALISTIC_MOCK_RATE = 0.03;
 
 // meta는 원 실행 기록이므로 필수 키만 확인하고 나머지는 그대로 보존
 const storedReportSchema = z.object({
@@ -41,11 +43,14 @@ async function recompute(reportPath: string): Promise<void> {
   const cases = parseEvalCases(JSON.parse(await readFile(casesPath, 'utf8')));
   const meta: ReportMeta = { ...(stored.meta as unknown as ReportMeta), recomputedAt: new Date().toISOString() };
   const report = buildReport(meta, computeMetrics(cases));
-  const markdown = renderMarkdown(report);
+  // 실모델 리포트는 분석 부록도 현재 정의로 다시 계산, 비교 기준은 모의 현실화 비율 0.03 (SPEC 7.3)
+  const analysis = stored.meta.mode === 'real' ? analyzeRealRun(cases, { mockRate: REALISTIC_MOCK_RATE }) : null;
+  const markdown = analysis === null ? renderMarkdown(report) : `${renderMarkdown(report)}\n${renderAnalysisMarkdown(analysis)}`;
 
   const base = reportPath.replace(/\.json$/, '.recomputed');
   await writeFile(`${base}.json`, `${JSON.stringify(report, null, 2)}\n`);
   await writeFile(`${base}.md`, markdown);
+  if (analysis !== null) await writeFile(`${base}.analysis.json`, `${JSON.stringify(analysis, null, 2)}\n`);
   const { claims } = report.metrics.overall;
   console.log(`${reportPath}: claim ${claims.claims}`);
   console.table({

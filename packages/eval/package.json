@@ -19,7 +19,8 @@
     "generate": "tsx src/cli.ts",
     "render": "tsx src/render-cli.ts",
     "split": "tsx src/split-cli.ts",
-    "recompute": "tsx src/recompute-cli.ts"
+    "recompute": "tsx src/recompute-cli.ts",
+    "sample": "tsx src/sample-cli.ts"
   },
   "dependencies": {
     "@proofgate/schema": "workspace:*",

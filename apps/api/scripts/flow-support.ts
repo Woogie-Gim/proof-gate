@@ -160,15 +160,29 @@ export async function upload(ctx: FlowContext, set: SetInput): Promise<string> {
   return uploadResponseSchema.parse(await response.json()).claimId;
 }
 
-export async function waitForFinal(ctx: FlowContext, claimIds: string[], timeoutMs: number): Promise<void> {
+// 모든 문서가 분기될 때까지 대기, shouldAbort가 사유를 돌려주면 대기를 멈추고 그 사유를 반환
+export async function waitForFinal(
+  ctx: FlowContext,
+  claimIds: string[],
+  timeoutMs: number,
+  shouldAbort?: () => Promise<string | null>,
+): Promise<string | null> {
   const deadline = Date.now() + timeoutMs;
   const notFinal = { claimId: { in: claimIds }, status: { notIn: [...FINAL_STATUSES] } };
   while (Date.now() < deadline) {
-    if ((await ctx.prisma.document.count({ where: notFinal })) === 0) return;
+    if ((await ctx.prisma.document.count({ where: notFinal })) === 0) return null;
+    const reason = shouldAbort === undefined ? null : await shouldAbort();
+    if (reason !== null) return reason;
     await sleep(300);
   }
   const stuck = await ctx.prisma.document.findMany({ where: notFinal, select: { id: true, status: true } });
   throw new Error(`분기 대기 시간 초과, 미완료 ${stuck.length}건: ${stuck.map((doc) => `${doc.id}=${doc.status}`).join(', ')}`);
+}
+
+// 비용 상한 차단(BudgetExceededError)으로 실패한 단계가 있으면 그 오류 메시지
+export async function budgetBlocked(ctx: FlowContext): Promise<string | null> {
+  const step = await ctx.prisma.pipelineStep.findFirst({ where: { status: 'FAILED', error: { contains: '비용 상한 초과' } }, select: { error: true } });
+  return step?.error ?? null;
 }
 
 function toReasons(value: unknown): string[] {
@@ -240,8 +254,20 @@ export async function estimateRunCost(
   return { rows, estimateTotal, monthSpent, limit };
 }
 
+const ESTIMATE_ROW_LIMIT = 40;
+
 export function printEstimate(estimate: RunEstimate, env: Env): void {
-  console.table(estimate.rows.map((row) => ({ ...row, maxCost: usd(row.maxCost) })));
+  if (estimate.rows.length <= ESTIMATE_ROW_LIMIT) {
+    console.table(estimate.rows.map((row) => ({ ...row, maxCost: usd(row.maxCost) })));
+  } else {
+    // 문서가 많으면 단계별 합계만
+    const byLevel = new Map<string, { 문서: number; maxCost: number }>();
+    for (const row of estimate.rows) {
+      const entry = byLevel.get(row.level) ?? { 문서: 0, maxCost: 0 };
+      byLevel.set(row.level, { 문서: entry.문서 + 1, maxCost: entry.maxCost + row.maxCost });
+    }
+    console.table(Object.fromEntries([...byLevel].map(([level, entry]) => [level, { 문서: entry.문서, maxCost: usd(entry.maxCost) }])));
+  }
   console.table([
     { 항목: '예상 최대 비용', 값: usd(estimate.estimateTotal) },
     { 항목: '이번 실행 상한 EVAL_RUN_BUDGET_USD', 값: usd(env.EVAL_RUN_BUDGET_USD) },

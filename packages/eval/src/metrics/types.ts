@@ -8,6 +8,23 @@ import type { Ratio } from './ratio.js';
 
 export type Route = 'AUTO_APPROVED' | 'NEEDS_REVIEW';
 
+// EXTRACT 회차 1건, 두 시도 모두 스키마 위반이면 ok false와 fields null
+export interface ExtractRunRecord {
+  ok: boolean;
+  fields: ExtractedDocument | null;
+  attempts: number;
+}
+
+// 모델 호출 시도 1건 (llm_calls 1행)
+export interface LlmCallRecord {
+  step: string;
+  success: boolean;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  latencyMs: number;
+}
+
 // 파이프라인이 처리한 문서 1건, docId는 정답 라벨의 문서 ID
 export interface EvalDocument {
   docId: string;
@@ -17,6 +34,10 @@ export interface EvalDocument {
   reasons: string[];
   // 모의 제공자가 이 문서에 주입한 오류 종류, 실모델은 빈 배열
   injected: string[];
+  // 실모델 분석용 두 회차 추출 결과, 분류 실패면 없음
+  runs?: ExtractRunRecord[] | undefined;
+  // 이 문서의 모델 호출 기록, 재사용된 문서는 빈 배열
+  calls?: LlmCallRecord[] | undefined;
 }
 
 // 세트 하나를 열화 단계 하나로 올린 claim 1건
@@ -26,6 +47,8 @@ export interface EvalCase {
   label: ClaimSetLabel;
   route: Route;
   documents: EvalDocument[];
+  // 업로드부터 마지막 문서 분기까지
+  durationMs?: number | undefined;
 }
 
 export interface FieldStats {

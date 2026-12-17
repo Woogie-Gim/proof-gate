@@ -11,6 +11,10 @@ export const evalDocumentSchema = z.object({
   fields: extractedDocumentSchema.nullable(),
   reasons: z.array(z.string()),
   injected: z.array(z.string()),
+  runs: z.array(z.object({ ok: z.boolean(), fields: extractedDocumentSchema.nullable(), attempts: z.int() })).optional(),
+  calls: z
+    .array(z.object({ step: z.string(), success: z.boolean(), inputTokens: z.int(), outputTokens: z.int(), costUsd: z.number(), latencyMs: z.int() }))
+    .optional(),
 });
 
 export const evalCaseSchema = z.object({
@@ -19,6 +23,7 @@ export const evalCaseSchema = z.object({
   label: claimSetLabelSchema,
   route: z.enum(['AUTO_APPROVED', 'NEEDS_REVIEW']),
   documents: z.array(evalDocumentSchema),
+  durationMs: z.number().optional(),
 });
 
 export function parseEvalCases(value: unknown): EvalCase[] {

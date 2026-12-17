@@ -1,0 +1,324 @@
+{
+  "name": "seed42-n240-4b91f2e3-real-baseline-n50",
+  "datasetVersion": "seed42-n240-4b91f2e3",
+  "split": "dev",
+  "config": {
+    "seed": 42,
+    "perRule": 3,
+    "normal": 23
+  },
+  "counts": {
+    "NORMAL": 23,
+    "R-01": 3,
+    "R-02": 3,
+    "R-03": 3,
+    "R-04": 3,
+    "R-05": 3,
+    "R-06": 3,
+    "R-07": 3,
+    "R-08": 3,
+    "R-09": 3
+  },
+  "sets": [
+    {
+      "setId": "set-0179",
+      "scenario": "R-01",
+      "variant": "CLAIM_OVER_BILL",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0191",
+      "scenario": "R-02",
+      "variant": "MISSING_CLAIM_FORM",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0118",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0193",
+      "scenario": "R-03",
+      "variant": null,
+      "duplicateOf": "set-0118"
+    },
+    {
+      "setId": "set-0199",
+      "scenario": "R-04",
+      "variant": "DEADLINE_JUST_EXCEEDED",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0209",
+      "scenario": "R-05",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0218",
+      "scenario": "R-06",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0041",
+      "scenario": "R-07",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0043",
+      "scenario": "R-08",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0240",
+      "scenario": "R-09",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0049",
+      "scenario": "NORMAL",
+      "variant": "AT_LIMIT",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0178",
+      "scenario": "R-01",
+      "variant": "CLAIM_OVER_BILL",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0190",
+      "scenario": "R-02",
+      "variant": "MISSING_RECEIPT",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0169",
+      "scenario": "NORMAL",
+      "variant": "AT_LIMIT",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0194",
+      "scenario": "R-03",
+      "variant": null,
+      "duplicateOf": "set-0169"
+    },
+    {
+      "setId": "set-0205",
+      "scenario": "R-04",
+      "variant": "DEADLINE_JUST_EXCEEDED",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0208",
+      "scenario": "R-05",
+      "variant": "JUST_OVER_LIMIT",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0219",
+      "scenario": "R-06",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0040",
+      "scenario": "R-07",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0042",
+      "scenario": "R-08",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0234",
+      "scenario": "R-09",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0110",
+      "scenario": "NORMAL",
+      "variant": "NEAR_DEADLINE",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0168",
+      "scenario": "NORMAL",
+      "variant": "NEAR_LIMIT",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0111",
+      "scenario": "NORMAL",
+      "variant": "NO_BANK_COPY",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0112",
+      "scenario": "NORMAL",
+      "variant": "SMALL_AMOUNT",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0018",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0019",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0063",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0062",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0014",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0065",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0184",
+      "scenario": "R-01",
+      "variant": "CLAIM_OVER_BILL",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0188",
+      "scenario": "R-02",
+      "variant": "MISSING_CLAIM_FORM",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0115",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0196",
+      "scenario": "R-03",
+      "variant": null,
+      "duplicateOf": "set-0115"
+    },
+    {
+      "setId": "set-0204",
+      "scenario": "R-04",
+      "variant": "TREATMENT_AFTER_CLAIM",
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0207",
+      "scenario": "R-05",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0213",
+      "scenario": "R-06",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0225",
+      "scenario": "R-07",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0044",
+      "scenario": "R-08",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0235",
+      "scenario": "R-09",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0015",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0064",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0016",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0067",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0017",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0007",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0066",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0010",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    },
+    {
+      "setId": "set-0006",
+      "scenario": "NORMAL",
+      "variant": null,
+      "duplicateOf": null
+    }
+  ]
+}
