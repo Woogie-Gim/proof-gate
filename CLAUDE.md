@@ -27,6 +27,7 @@ pnpm --filter web dev     # 웹 개발 서버
 pnpm --filter eval generate -- --seed 42  # 합성 청구 세트 정답 라벨 생성 (packages/eval/out)
 pnpm --filter eval render -- --seed 42    # 서류 PNG와 PDF 열화 3단계 증분 렌더 (out/render, 새 세트와 라벨이 바뀐 세트만, --clean은 전체, --limit으로 세트 수 제한)
 pnpm --filter eval split -- --seed 42     # 개발용, 홀드아웃 분할 매니페스트 생성 (packages/eval/datasets/{버전}.json, 커밋 대상, 같은 버전 덮어쓰기 금지, --check는 확인만)
+pnpm --filter eval recompute -- <리포트.json> --docs <이름>  # 저장된 .cases.json을 현재 지표 정의로 재집계 (파이프라인 재실행 없음, --docs는 docs/eval/{이름}.md)
 pnpm --filter eval test:render            # Playwright Chromium이 필요한 렌더 테스트 (CI 제외, 브라우저 없으면 건너뜀)
 pnpm run check            # CI와 같은 순서로 generate, validate, typecheck, lint, test
 pnpm --filter api db:migrate  # Prisma 마이그레이션 생성과 적용

@@ -1,5 +1,6 @@
 import type { DocumentType, ExtractedDocument } from '@proofgate/schema';
 import type { ClaimSetLabel, RuleId, Scenario } from '../label-schema.js';
+import type { MisreadWeight } from './core-fields.js';
 import type { FieldMatch } from './field-compare.js';
 import type { Ratio } from './ratio.js';
 
@@ -36,14 +37,22 @@ export interface FieldStats {
 
 export interface ClaimStats {
   claims: number;
+  // 전체 claim 기준 자동 처리율 (보조)
   autoProcessing: Ratio;
+  // 정상 claim 기준 자동 처리율, 목표 70%의 기준 (SPEC 6.4)
+  autoProcessingNormal: Ratio;
   errorDetection: Ratio;
   falsePositive: Ratio;
+  // 위반 놓침 또는 핵심 필드 오독
   autoApproveError: Ratio;
   // 자동 승인 오류 분해, 분모는 모두 자동 승인 claim 수
   missedViolation: Ratio;
-  valueMisread: Ratio;
+  coreMisread: Ratio;
   bothErrors: Ratio;
+  // 비핵심 필드 오독 claim, 자동 승인 오류에는 넣지 않음
+  nonCoreMisread: Ratio;
+  // 2026-12-17 이전 정의, 위반 놓침 또는 필드 하나라도 오독
+  autoApproveErrorV1: Ratio;
 }
 
 export interface RuleStats {
@@ -52,7 +61,7 @@ export interface RuleStats {
   reasonMatched: Ratio;
 }
 
-export type AutoApproveErrorKind = 'MISSED_VIOLATION' | 'VALUE_MISREAD';
+export type AutoApproveErrorKind = 'MISSED_VIOLATION' | 'CORE_MISREAD';
 
 export interface MisreadField extends FieldMatch {
   docId: string;
@@ -63,8 +72,10 @@ export interface AutoApproveErrorCase {
   setId: string;
   level: number;
   scenario: Scenario;
+  // 비핵심 오독만 있는 자동 승인 claim은 빈 배열
   kinds: AutoApproveErrorKind[];
   violations: RuleId[];
+  // 핵심과 비핵심 오독 모두, 각 항목의 weight로 구분
   misreads: MisreadField[];
 }
 
@@ -72,6 +83,7 @@ export interface AutoApproveErrorCase {
 export interface MisreadFieldStat {
   documentType: string;
   field: string;
+  weight: MisreadWeight;
   // 이 필드가 틀린 채 자동 승인된 claim 수
   claims: number;
   byLevel: Record<string, number>;
@@ -85,5 +97,8 @@ export interface EvalMetrics {
   byDocumentType: ({ type: DocumentType } & FieldStats)[];
   byRule: RuleStats[];
   autoApproveErrors: AutoApproveErrorCase[];
+  // 자동 승인 오류는 아니지만 비핵심 필드가 틀린 채 자동 승인된 claim
+  nonCoreMisreads: AutoApproveErrorCase[];
+  // 위 두 목록의 틀린 필드 분포
   autoApproveErrorFields: MisreadFieldStat[];
 }

@@ -7,6 +7,7 @@
 | 항목 | 값 |
 | --- | --- |
 | 실행 시각 | 2026-12-13T04:44:32.508Z |
+| 재집계 시각 (현재 지표 정의) | 2026-12-17T04:54:34.400Z |
 | git 커밋 | d927dcb |
 | 모드 | 모의 제공자 |
 | 주입 | 주입 있음 (시드 42, valueChange 0.03, nullField 0.03, formatViolation 0.03, runMismatch 0.03, misclassify 0.03) |
@@ -26,13 +27,16 @@
 | 지표 | 전체 | L1 | L2 | L3 | 목표 (가안) |
 | --- | --- | --- | --- | --- | --- |
 | 평가 claim 수 | 504 | 168 | 168 | 168 | - |
-| 자동 처리율 | 40.3% (203/504) | 41.7% (70/168) | 39.3% (66/168) | 39.9% (67/168) | 70% 이상 |
+| 자동 처리율 (정상 claim 기준) | 64.1% (202/315) | 66.7% (70/105) | 62.9% (66/105) | 62.9% (66/105) | 70% 이상 |
+| 자동 처리율 (전체 claim 기준) | 40.3% (203/504) | 41.7% (70/168) | 39.3% (66/168) | 39.9% (67/168) | - |
 | 오류 탐지율 | 99.5% (188/189) | 100.0% (63/63) | 100.0% (63/63) | 98.4% (62/63) | 90% 이상 |
 | 정상 세트 오탐률 | 35.9% (113/315) | 33.3% (35/105) | 37.1% (39/105) | 37.1% (39/105) | - |
-| 자동 승인 오류율 | 5.9% (12/203) | 7.1% (5/70) | 6.1% (4/66) | 4.5% (3/67) | 2% 이하 |
+| 자동 승인 오류율 (핵심 필드 기준) | 4.9% (10/203) | 4.3% (3/70) | 6.1% (4/66) | 4.5% (3/67) | 2% 이하 |
 |   위반 놓침 | 0.5% (1/203) | 0.0% (0/70) | 0.0% (0/66) | 1.5% (1/67) | - |
-|   값 오독 | 5.9% (12/203) | 7.1% (5/70) | 6.1% (4/66) | 4.5% (3/67) | - |
+|   핵심 필드 오독 | 4.9% (10/203) | 4.3% (3/70) | 6.1% (4/66) | 4.5% (3/67) | - |
 |   둘 다 해당 | 0.5% (1/203) | 0.0% (0/70) | 0.0% (0/66) | 1.5% (1/67) | - |
+| 비핵심 필드 오독률 (보조) | 1.0% (2/203) | 2.9% (2/70) | 0.0% (0/66) | 0.0% (0/67) | - |
+| 자동 승인 오류율 v1 (비교용, 전 필드) | 5.9% (12/203) | 7.1% (5/70) | 6.1% (4/66) | 4.5% (3/67) | - |
 | 필드 정확도 | 95.8% (6648/6942) | 96.0% (2221/2314) | 95.7% (2215/2314) | 95.6% (2212/2314) | 95% 이상 |
 | null 비율 | 3.3% (227/6942) | 2.9% (66/2314) | 3.5% (80/2314) | 3.5% (81/2314) | - |
 | 문서 분류 정확도 | 97.5% (1931/1980) | 98.2% (648/660) | 97.1% (641/660) | 97.3% (642/660) | - |
@@ -64,27 +68,32 @@
 
 | 세트 | 단계 | 시나리오 | 오류 종류 | 틀린 필드 (정답 → 채택 값) | 주입 |
 | --- | --- | --- | --- | --- | --- |
-| set-0006 | L1 | NORMAL | 값 오독 | ITEMIZED_BILL.items: [{"name":"영상진단료","amount":46960},{"name":"처치 및 수술료","amount":101510}] → [{"name":"영상진단료","amount":46960},{"name":"처치 및 수쳃료","amount":101510}] | valueChange |
-| set-0011 | L1 | NORMAL | 값 오독 | RECEIPT.paidAmount: 100360 → 119515 | valueChange |
-| set-0063 | L1 | NORMAL | 값 오독 | BANK_COPY.maskedAccountNumber: "117-****-***183" → "117-****-***153" | valueChange |
-| set-0098 | L1 | NORMAL | 값 오독 | BANK_COPY.maskedAccountNumber: "825-****-***105" → "865-****-***105" | valueChange |
-| set-0170 | L1 | NORMAL | 값 오독 | ITEMIZED_BILL.items: [{"name":"검사료","amount":93100},{"name":"처치 및 수술료","amount":112550},{"name":"물리치료료","amount":10140},{"name":"약제비","amount":4150}] → [{"name":"검사집","amount":93100},{"name":"처치 및 수술료","amount":112550},{"name":"물리치료료","amount":10140},{"name":"약제비","amount":4150}] | valueChange |
-| set-0073 | L2 | NORMAL | 값 오독 | CLAIM_FORM.claimDate: "2026-09-24" → "2026-09-29" | valueChange |
-| set-0148 | L2 | NORMAL | 값 오독 | BANK_COPY.maskedAccountNumber: "991-****-***534" → "911-****-***534" | valueChange |
-| set-0160 | L2 | NORMAL | 값 오독 | CLAIM_FORM.claimDate: "2026-11-22" → "2026-11-17" | valueChange |
-| set-0169 | L2 | NORMAL | 값 오독 | CLAIM_FORM.claimDate: "2026-11-13" → "2026-11-14" | valueChange |
-| set-0011 | L3 | NORMAL | 값 오독 | CLAIM_FORM.claimDate: "2026-09-06" → "2026-09-01"; BANK_COPY.maskedAccountNumber: "100-****-***210" → "100-****-***212" | valueChange |
-| set-0048 | L3 | NORMAL | 값 오독 | BANK_COPY.maskedAccountNumber: "251-****-***331" → "221-****-***331" | valueChange |
-| set-0196 | L3 | R-03 | 위반 놓침, 값 오독 | RECEIPT.paidAmount: 119520 → 149806 | valueChange |
+| set-0011 | L1 | NORMAL | 핵심 필드 오독 | RECEIPT.paidAmount: 100360 → 119515 | valueChange |
+| set-0063 | L1 | NORMAL | 핵심 필드 오독 | BANK_COPY.maskedAccountNumber: "117-****-***183" → "117-****-***153" | valueChange |
+| set-0098 | L1 | NORMAL | 핵심 필드 오독 | BANK_COPY.maskedAccountNumber: "825-****-***105" → "865-****-***105" | valueChange |
+| set-0073 | L2 | NORMAL | 핵심 필드 오독 | CLAIM_FORM.claimDate: "2026-09-24" → "2026-09-29" | valueChange |
+| set-0148 | L2 | NORMAL | 핵심 필드 오독 | BANK_COPY.maskedAccountNumber: "991-****-***534" → "911-****-***534" | valueChange |
+| set-0160 | L2 | NORMAL | 핵심 필드 오독 | CLAIM_FORM.claimDate: "2026-11-22" → "2026-11-17" | valueChange |
+| set-0169 | L2 | NORMAL | 핵심 필드 오독 | CLAIM_FORM.claimDate: "2026-11-13" → "2026-11-14" | valueChange |
+| set-0011 | L3 | NORMAL | 핵심 필드 오독 | CLAIM_FORM.claimDate: "2026-09-06" → "2026-09-01"; BANK_COPY.maskedAccountNumber: "100-****-***210" → "100-****-***212" | valueChange |
+| set-0048 | L3 | NORMAL | 핵심 필드 오독 | BANK_COPY.maskedAccountNumber: "251-****-***331" → "221-****-***331" | valueChange |
+| set-0196 | L3 | R-03 | 위반 놓침, 핵심 필드 오독 | RECEIPT.paidAmount: 119520 → 149806 | valueChange |
 
-## 자동 승인 오류 필드 분포
+## 비핵심 필드만 틀린 자동 승인 (자동 승인 오류 아님)
 
-| 문서 유형 | 필드 | claim | 단계별 | 주입 종류별 |
-| --- | --- | --- | --- | --- |
-| BANK_COPY | maskedAccountNumber | 5 | L1 2, L2 1, L3 2 | valueChange 5 |
-| CLAIM_FORM | claimDate | 4 | L2 3, L3 1 | valueChange 4 |
-| ITEMIZED_BILL | items | 2 | L1 2 | valueChange 2 |
-| RECEIPT | paidAmount | 2 | L1 1, L3 1 | valueChange 2 |
+| 세트 | 단계 | 시나리오 | 오류 종류 | 틀린 필드 (정답 → 채택 값) | 주입 |
+| --- | --- | --- | --- | --- | --- |
+| set-0006 | L1 | NORMAL | 비핵심 필드 오독 | ITEMIZED_BILL.items (비핵심): [{"name":"영상진단료","amount":46960},{"name":"처치 및 수술료","amount":101510}] → [{"name":"영상진단료","amount":46960},{"name":"처치 및 수쳃료","amount":101510}] | valueChange |
+| set-0170 | L1 | NORMAL | 비핵심 필드 오독 | ITEMIZED_BILL.items (비핵심): [{"name":"검사료","amount":93100},{"name":"처치 및 수술료","amount":112550},{"name":"물리치료료","amount":10140},{"name":"약제비","amount":4150}] → [{"name":"검사집","amount":93100},{"name":"처치 및 수술료","amount":112550},{"name":"물리치료료","amount":10140},{"name":"약제비","amount":4150}] | valueChange |
+
+## 자동 승인 claim의 틀린 필드 분포
+
+| 문서 유형 | 필드 | 구분 | claim | 단계별 | 주입 종류별 |
+| --- | --- | --- | --- | --- | --- |
+| BANK_COPY | maskedAccountNumber | 핵심 | 5 | L1 2, L2 1, L3 2 | valueChange 5 |
+| CLAIM_FORM | claimDate | 핵심 | 4 | L2 3, L3 1 | valueChange 4 |
+| ITEMIZED_BILL | items | 비핵심 | 2 | L1 2 | valueChange 2 |
+| RECEIPT | paidAmount | 핵심 | 2 | L1 1, L3 1 | valueChange 2 |
 
 ## 참고
 

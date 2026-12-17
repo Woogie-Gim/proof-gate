@@ -18,7 +18,8 @@
     "test:render": "vitest run --config vitest.browser.config.ts",
     "generate": "tsx src/cli.ts",
     "render": "tsx src/render-cli.ts",
-    "split": "tsx src/split-cli.ts"
+    "split": "tsx src/split-cli.ts",
+    "recompute": "tsx src/recompute-cli.ts"
   },
   "dependencies": {
     "@proofgate/schema": "workspace:*",

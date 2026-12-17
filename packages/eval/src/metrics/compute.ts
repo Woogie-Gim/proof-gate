@@ -47,26 +47,34 @@ function fieldStats(documents: readonly ScoredDocument[]): FieldStats {
 const isViolation = (scored: ScoredCase) => scored.evalCase.label.expected.violations.length > 0;
 const isReview = (scored: ScoredCase) => scored.evalCase.route === 'NEEDS_REVIEW';
 
+const hasCoreMisread = (scored: ScoredCase) => scored.misreads.some((m) => m.weight === 'CORE');
+const hasNonCoreMisread = (scored: ScoredCase) => scored.misreads.some((m) => m.weight === 'NON_CORE');
+
+// 자동 승인 오류 종류, 비핵심 오독은 오류로 세지 않음 (SPEC 6.5)
 function errorKinds(scored: ScoredCase): AutoApproveErrorKind[] {
   const kinds: AutoApproveErrorKind[] = [];
   if (isViolation(scored)) kinds.push('MISSED_VIOLATION');
-  if (scored.misreads.length > 0) kinds.push('VALUE_MISREAD');
+  if (hasCoreMisread(scored)) kinds.push('CORE_MISREAD');
   return kinds;
 }
 
 function claimStats(cases: readonly ScoredCase[]): ClaimStats {
   const approved = cases.filter((scored) => !isReview(scored));
+  const normal = cases.filter((scored) => !isViolation(scored));
   const kindsOf = approved.map(errorKinds);
   const count = (predicate: (kinds: AutoApproveErrorKind[]) => boolean) => kindsOf.filter(predicate).length;
   return {
     claims: cases.length,
     autoProcessing: ratio(approved.length, cases.length),
+    autoProcessingNormal: ratioOf(normal, (scored) => !isReview(scored)),
     errorDetection: ratioOf(cases.filter(isViolation), isReview),
-    falsePositive: ratioOf(cases.filter((scored) => !isViolation(scored)), isReview),
+    falsePositive: ratioOf(normal, isReview),
     autoApproveError: ratio(count((kinds) => kinds.length > 0), approved.length),
     missedViolation: ratio(count((kinds) => kinds.includes('MISSED_VIOLATION')), approved.length),
-    valueMisread: ratio(count((kinds) => kinds.includes('VALUE_MISREAD')), approved.length),
+    coreMisread: ratio(count((kinds) => kinds.includes('CORE_MISREAD')), approved.length),
     bothErrors: ratio(count((kinds) => kinds.length === 2), approved.length),
+    nonCoreMisread: ratioOf(approved, hasNonCoreMisread),
+    autoApproveErrorV1: ratioOf(approved, (scored) => isViolation(scored) || scored.misreads.length > 0),
   };
 }
 
@@ -86,18 +94,18 @@ export function computeMetrics(cases: readonly EvalCase[]): EvalMetrics {
   const documents = scored.flatMap((s) => s.documents);
   const levels = [...new Set(cases.map((c) => c.level))].sort((a, b) => a - b);
 
-  const autoApproveErrors: AutoApproveErrorCase[] = scored
+  const approvedCases: AutoApproveErrorCase[] = scored
     .filter((s) => !isReview(s))
-    .map((s) => ({ s, kinds: errorKinds(s) }))
-    .filter(({ kinds }) => kinds.length > 0)
-    .map(({ s, kinds }) => ({
+    .map((s) => ({
       setId: s.evalCase.setId,
       level: s.evalCase.level,
       scenario: s.evalCase.label.scenario,
-      kinds,
+      kinds: errorKinds(s),
       violations: s.evalCase.label.expected.violations,
       misreads: s.misreads,
     }));
+  const autoApproveErrors = approvedCases.filter((c) => c.kinds.length > 0);
+  const nonCoreMisreads = approvedCases.filter((c) => c.kinds.length === 0 && c.misreads.length > 0);
 
   return {
     overall: { fields: fieldStats(documents), claims: claimStats(scored) },
@@ -109,11 +117,12 @@ export function computeMetrics(cases: readonly EvalCase[]): EvalMetrics {
     byDocumentType: DOCUMENT_TYPES.map((type) => ({ type, ...fieldStats(documents.filter((doc) => doc.type === type)) })),
     byRule: ruleStats(scored),
     autoApproveErrors,
-    autoApproveErrorFields: misreadFieldDistribution(autoApproveErrors),
+    nonCoreMisreads,
+    autoApproveErrorFields: misreadFieldDistribution([...autoApproveErrors, ...nonCoreMisreads]),
   };
 }
 
-// 잘못된 자동 승인의 틀린 필드를 문서 유형.필드별로 집계, claim 수 내림차순
+// 자동 승인된 claim의 틀린 필드를 문서 유형.필드.무게별로 집계, claim 수 내림차순
 export function misreadFieldDistribution(errors: readonly AutoApproveErrorCase[]): MisreadFieldStat[] {
   const stats = new Map<string, MisreadFieldStat>();
   const bump = (record: Record<string, number>, key: string) => {
@@ -122,8 +131,9 @@ export function misreadFieldDistribution(errors: readonly AutoApproveErrorCase[]
   for (const error of errors) {
     for (const misread of error.misreads) {
       const documentType = misread.docId.replace(/^set-\d{4}-/, '');
-      const key = `${documentType}.${misread.field}`;
-      const stat = stats.get(key) ?? { documentType, field: misread.field, claims: 0, byLevel: {}, byInjected: {} };
+      const weight = misread.weight ?? 'CORE';
+      const key = `${documentType}.${misread.field}.${weight}`;
+      const stat = stats.get(key) ?? { documentType, field: misread.field, weight, claims: 0, byLevel: {}, byInjected: {} };
       stat.claims += 1;
       bump(stat.byLevel, `L${error.level}`);
       for (const kind of misread.injected.length > 0 ? misread.injected : ['NONE']) bump(stat.byInjected, kind);

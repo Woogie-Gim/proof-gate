@@ -28,6 +28,8 @@ export interface ReportMeta {
   confidenceThreshold: number;
   cost: { estimateMaxUsd: number | null; actualUsd: number; llmCalls: number };
   notes: string[];
+  // 저장된 claim 원자료로 현재 지표 정의에 맞춰 다시 계산한 시각 (SPEC 6.6 재집계)
+  recomputedAt?: string;
 }
 
 export interface EvalReport {
@@ -64,6 +66,7 @@ function metaSection(meta: ReportMeta): string {
   const scenarios = Object.entries(dataset.scenarioCounts).map(([scenario, count]) => `${scenario} ${count}`).join(', ');
   return table(['항목', '값'], [
     ['실행 시각', meta.generatedAt],
+    ...(meta.recomputedAt === undefined ? [] : [['재집계 시각 (현재 지표 정의)', meta.recomputedAt]]),
     ['git 커밋', meta.gitCommit ?? '알 수 없음'],
     ['모드', meta.mode === 'mock' ? '모의 제공자' : '실모델'],
     ['주입', injection.seed === null ? injection.name : `${injection.name} (시드 ${injection.seed}, ${rates})`],
@@ -87,13 +90,16 @@ function summarySection(metrics: EvalMetrics): string {
   const fieldRow = (name: string, target: string, pick: (stats: FieldStats) => Ratio) => [name, ...columns.map((c) => pick(c.fields).display), target];
   return table(['지표', ...columns.map((c) => c.label), '목표 (가안)'], [
     claimRow('평가 claim 수', '-', (s) => s.claims),
-    claimRow('자동 처리율', '70% 이상', (s) => s.autoProcessing),
+    claimRow('자동 처리율 (정상 claim 기준)', '70% 이상', (s) => s.autoProcessingNormal),
+    claimRow('자동 처리율 (전체 claim 기준)', '-', (s) => s.autoProcessing),
     claimRow('오류 탐지율', '90% 이상', (s) => s.errorDetection),
     claimRow('정상 세트 오탐률', '-', (s) => s.falsePositive),
-    claimRow('자동 승인 오류율', '2% 이하', (s) => s.autoApproveError),
+    claimRow('자동 승인 오류율 (핵심 필드 기준)', '2% 이하', (s) => s.autoApproveError),
     claimRow('  위반 놓침', '-', (s) => s.missedViolation),
-    claimRow('  값 오독', '-', (s) => s.valueMisread),
+    claimRow('  핵심 필드 오독', '-', (s) => s.coreMisread),
     claimRow('  둘 다 해당', '-', (s) => s.bothErrors),
+    claimRow('비핵심 필드 오독률 (보조)', '-', (s) => s.nonCoreMisread),
+    claimRow('자동 승인 오류율 v1 (비교용, 전 필드)', '-', (s) => s.autoApproveErrorV1),
     fieldRow('필드 정확도', '95% 이상', (s) => s.accuracy),
     fieldRow('null 비율', '-', (s) => s.nullRate),
     fieldRow('문서 분류 정확도', '-', (s) => s.classification),
@@ -105,15 +111,17 @@ function errorRows(errors: AutoApproveErrorCase[]): string[][] {
     error.setId,
     `L${error.level}`,
     error.scenario,
-    error.kinds.map((kind) => (kind === 'MISSED_VIOLATION' ? '위반 놓침' : '값 오독')).join(', '),
-    error.misreads.map((m) => `${m.docId.replace(/^set-\d{4}-/, '')}.${m.field}: ${JSON.stringify(m.expected)} → ${JSON.stringify(m.actual)}`).join('; ') || '-',
+    error.kinds.map((kind) => (kind === 'MISSED_VIOLATION' ? '위반 놓침' : '핵심 필드 오독')).join(', ') || '비핵심 필드 오독',
+    error.misreads
+      .map((m) => `${m.docId.replace(/^set-\d{4}-/, '')}.${m.field}${m.weight === 'NON_CORE' ? ' (비핵심)' : ''}: ${JSON.stringify(m.expected)} → ${JSON.stringify(m.actual)}`)
+      .join('; ') || '-',
     [...new Set(error.misreads.flatMap((m) => m.injected))].join(', ') || '-',
   ]);
 }
 
 function fieldDistributionRows(stats: MisreadFieldStat[]): string[][] {
   const pairs = (record: Record<string, number>) => Object.entries(record).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k} ${v}`).join(', ');
-  return stats.map((s) => [s.documentType, s.field, String(s.claims), pairs(s.byLevel), pairs(s.byInjected)]);
+  return stats.map((s) => [s.documentType, s.field, s.weight === 'CORE' ? '핵심' : '비핵심', String(s.claims), pairs(s.byLevel), pairs(s.byInjected)]);
 }
 
 export function renderMarkdown(report: EvalReport): string {
@@ -134,10 +142,14 @@ export function renderMarkdown(report: EvalReport): string {
     metrics.autoApproveErrors.length === 0
       ? '없음'
       : table(['세트', '단계', '시나리오', '오류 종류', '틀린 필드 (정답 → 채택 값)', '주입'], errorRows(metrics.autoApproveErrors)),
-    '## 자동 승인 오류 필드 분포',
+    '## 비핵심 필드만 틀린 자동 승인 (자동 승인 오류 아님)',
+    metrics.nonCoreMisreads.length === 0
+      ? '없음'
+      : table(['세트', '단계', '시나리오', '오류 종류', '틀린 필드 (정답 → 채택 값)', '주입'], errorRows(metrics.nonCoreMisreads)),
+    '## 자동 승인 claim의 틀린 필드 분포',
     metrics.autoApproveErrorFields.length === 0
       ? '없음'
-      : table(['문서 유형', '필드', 'claim', '단계별', '주입 종류별'], fieldDistributionRows(metrics.autoApproveErrorFields)),
+      : table(['문서 유형', '필드', '구분', 'claim', '단계별', '주입 종류별'], fieldDistributionRows(metrics.autoApproveErrorFields)),
   ];
   if (meta.notes.length > 0) {
     sections.push('## 참고', meta.notes.map((note) => `- ${note}`).join('\n'));

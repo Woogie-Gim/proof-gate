@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ExtractedDocument } from '@proofgate/schema';
+import { misreadWeight, type MisreadWeight } from './core-fields.js';
 
 // 정답 라벨 문서와 채택 값의 필드 비교 (SPEC 6.5 필드 정의)
 
@@ -11,6 +12,8 @@ export interface FieldMatch {
   ok: boolean;
   // 최상위 값이 null이거나 채택 값 자체가 없음
   isNull: boolean;
+  // 오답일 때 핵심 오독인지 비핵심 오독인지 (SPEC 6.5), 맞으면 null
+  weight: MisreadWeight | null;
 }
 
 // 문자열은 앞뒤 공백만 무시, 배열(items)과 나머지는 깊게 비교
@@ -28,6 +31,7 @@ export function compareFields(label: ExtractedDocument, adopted: ExtractedDocume
     .filter(([field]) => field !== 'type')
     .map(([field, expected]) => {
       const actual = actualFields?.[field] ?? null;
-      return { field, expected, actual, ok: actual !== null && sameValue(expected, actual), isNull: actual === null };
+      const ok = actual !== null && sameValue(expected, actual);
+      return { field, expected, actual, ok, isNull: actual === null, weight: ok ? null : misreadWeight(label.type, field, expected, actual) };
     });
 }

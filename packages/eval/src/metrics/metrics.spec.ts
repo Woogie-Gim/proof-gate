@@ -1,7 +1,8 @@
-import type { ClaimForm, Receipt } from '@proofgate/schema';
+import type { ClaimForm, ItemizedBill, Receipt } from '@proofgate/schema';
 import { describe, expect, it } from 'vitest';
 import type { ClaimSetLabel, RuleId, Scenario } from '../label-schema.js';
 import { computeMetrics, misreadFieldDistribution } from './compute.js';
+import { misreadWeight } from './core-fields.js';
 import { compareFields, sameValue } from './field-compare.js';
 import { NOT_APPLICABLE, ratio } from './ratio.js';
 import { HOLDOUT_WARNING, buildReport, renderMarkdown, reportTitle, type ReportMeta } from './report.js';
@@ -112,6 +113,10 @@ describe('computeMetrics 손계산 6건', () => {
     expect(claims.autoProcessing).toMatchObject({ numerator: 3, denominator: 6 });
   });
 
+  it('정상 claim 기준 자동 처리율 = 정상 A, B, E 중 자동 승인 A, E (1 - 오탐률)', () => {
+    expect(claims.autoProcessingNormal).toMatchObject({ numerator: 2, denominator: 3 });
+  });
+
   it('오류 탐지율 = 위반 C, D, F 중 검수 C, F', () => {
     expect(claims.errorDetection).toMatchObject({ numerator: 2, denominator: 3 });
   });
@@ -123,14 +128,17 @@ describe('computeMetrics 손계산 6건', () => {
   it('자동 승인 오류율 = 자동 승인 3건 중 D, E (D는 두 종류지만 1건)', () => {
     expect(claims.autoApproveError).toMatchObject({ numerator: 2, denominator: 3 });
     expect(claims.missedViolation).toMatchObject({ numerator: 1, denominator: 3 });
-    expect(claims.valueMisread).toMatchObject({ numerator: 2, denominator: 3 });
+    expect(claims.coreMisread).toMatchObject({ numerator: 2, denominator: 3 });
     expect(claims.bothErrors).toMatchObject({ numerator: 1, denominator: 3 });
+    // 비핵심 필드가 없는 입력이라 v1과 같고 비핵심 오독은 0
+    expect(claims.autoApproveErrorV1).toMatchObject({ numerator: 2, denominator: 3 });
+    expect(claims.nonCoreMisread).toMatchObject({ numerator: 0, denominator: 3 });
   });
 
   it('잘못된 자동 승인 목록에 종류, 틀린 필드, 주입 종류 기록', () => {
     expect(metrics.autoApproveErrors.map((e) => [e.setId, e.kinds])).toEqual([
-      ['set-0004', ['MISSED_VIOLATION', 'VALUE_MISREAD']],
-      ['set-0005', ['VALUE_MISREAD']],
+      ['set-0004', ['MISSED_VIOLATION', 'CORE_MISREAD']],
+      ['set-0005', ['CORE_MISREAD']],
     ]);
     const [d, e] = metrics.autoApproveErrors;
     expect(d?.misreads).toMatchObject([{ docId: 'set-0004-CLAIM_FORM', field: 'claimAmount', expected: 48000, actual: 84000, injected: ['valueChange'] }]);
@@ -229,8 +237,8 @@ describe('renderMarkdown', () => {
 
   it('잘못된 자동 승인 표에 틀린 필드와 주입 종류 표시', () => {
     const markdown = renderMarkdown(buildReport(meta, computeMetrics(cases)));
-    expect(markdown).toContain('| set-0004 | L1 | R-06 | 위반 놓침, 값 오독 | CLAIM_FORM.claimAmount: 48000 → 84000 | valueChange |');
-    expect(markdown).toContain('| CLAIM_FORM | claimAmount | 1 | L1 1 | valueChange 1 |');
+    expect(markdown).toContain('| set-0004 | L1 | R-06 | 위반 놓침, 핵심 필드 오독 | CLAIM_FORM.claimAmount: 48000 → 84000 | valueChange |');
+    expect(markdown).toContain('| CLAIM_FORM | claimAmount | 핵심 | 1 | L1 1 | valueChange 1 |');
     expect(markdown).toContain('| 평가셋 버전과 분할 | seed42-n1-00000000, 개발용 |');
     expect(markdown).not.toContain(HOLDOUT_WARNING);
   });
@@ -245,21 +253,103 @@ describe('renderMarkdown', () => {
 });
 
 describe('misreadFieldDistribution', () => {
-  const misread = (docId: string, field: string, injected: string[]) => ({ docId, field, expected: 1, actual: 2, ok: false, isNull: false, injected });
+  const misread = (docId: string, field: string, injected: string[]) => ({ docId, field, expected: 1, actual: 2, ok: false, isNull: false, weight: 'CORE' as const, injected });
 
   it('문서 유형.필드별 claim 수, 단계별, 주입 종류별 집계 (주입 없음은 NONE)', () => {
     const stats = misreadFieldDistribution([
-      { setId: 'set-0001', level: 1, scenario: 'NORMAL', kinds: ['VALUE_MISREAD'], violations: [], misreads: [misread('set-0001-RECEIPT', 'paidAmount', ['valueChange'])] },
-      { setId: 'set-0002', level: 3, scenario: 'NORMAL', kinds: ['VALUE_MISREAD'], violations: [], misreads: [misread('set-0002-RECEIPT', 'paidAmount', []), misread('set-0002-BANK_COPY', 'maskedAccountNumber', ['valueChange'])] },
+      { setId: 'set-0001', level: 1, scenario: 'NORMAL', kinds: ['CORE_MISREAD'], violations: [], misreads: [misread('set-0001-RECEIPT', 'paidAmount', ['valueChange'])] },
+      { setId: 'set-0002', level: 3, scenario: 'NORMAL', kinds: ['CORE_MISREAD'], violations: [], misreads: [misread('set-0002-RECEIPT', 'paidAmount', []), misread('set-0002-BANK_COPY', 'maskedAccountNumber', ['valueChange'])] },
     ]);
 
     expect(stats).toEqual([
-      { documentType: 'RECEIPT', field: 'paidAmount', claims: 2, byLevel: { L1: 1, L3: 1 }, byInjected: { valueChange: 1, NONE: 1 } },
-      { documentType: 'BANK_COPY', field: 'maskedAccountNumber', claims: 1, byLevel: { L3: 1 }, byInjected: { valueChange: 1 } },
+      { documentType: 'RECEIPT', field: 'paidAmount', weight: 'CORE', claims: 2, byLevel: { L1: 1, L3: 1 }, byInjected: { valueChange: 1, NONE: 1 } },
+      { documentType: 'BANK_COPY', field: 'maskedAccountNumber', weight: 'CORE', claims: 1, byLevel: { L3: 1 }, byInjected: { valueChange: 1 } },
     ]);
   });
 
   it('오류가 없으면 빈 배열', () => {
     expect(misreadFieldDistribution([])).toEqual([]);
+  });
+});
+
+describe('핵심 필드와 비핵심 필드 (SPEC 6.5)', () => {
+  const items = [{ name: '진찰료', amount: 18000 }, { name: '검사료', amount: 30000 }];
+  const bill: ItemizedBill = { type: 'ITEMIZED_BILL', hospital: '가온의원', treatmentDate: '2026-11-15', items, total: 48000 };
+
+  function billCase(setId: string, actual: ItemizedBill, overrides: Partial<EvalCase> = {}): EvalCase {
+    return {
+      setId,
+      level: 1,
+      route: 'AUTO_APPROVED',
+      label: {
+        setId,
+        scenario: 'NORMAL',
+        variant: null,
+        documents: [{ docId: `${setId}-ITEMIZED_BILL`, fields: bill }],
+        expected: { violations: [], route: 'AUTO_APPROVED', duplicateOf: null },
+      },
+      documents: [{ docId: `${setId}-ITEMIZED_BILL`, predictedType: 'ITEMIZED_BILL', fields: actual, reasons: [], injected: [] }],
+      ...overrides,
+    };
+  }
+
+  it('items 항목명만 다르면 비핵심, 금액이나 행 수가 다르면 핵심', () => {
+    expect(misreadWeight('ITEMIZED_BILL', 'items', items, [{ name: '진철료', amount: 18000 }, { name: '검사료', amount: 30000 }])).toBe('NON_CORE');
+    expect(misreadWeight('ITEMIZED_BILL', 'items', items, [{ name: '진찰료', amount: 16000 }, { name: '검사료', amount: 30000 }])).toBe('CORE');
+    expect(misreadWeight('ITEMIZED_BILL', 'items', items, [{ name: '진찰료', amount: 18000 }])).toBe('CORE');
+    expect(misreadWeight('ITEMIZED_BILL', 'items', items, null)).toBe('CORE');
+    expect(misreadWeight('ITEMIZED_BILL', 'total', 48000, 46000)).toBe('CORE');
+    expect(misreadWeight('BANK_COPY', 'maskedAccountNumber', '110-***-123456', '110-***-128456')).toBe('CORE');
+  });
+
+  it('compareFields는 맞은 필드의 weight를 null로 둠', () => {
+    const matches = compareFields(bill, { ...bill, total: 46000 });
+    expect(matches.find((m) => m.field === 'total')?.weight).toBe('CORE');
+    expect(matches.find((m) => m.field === 'hospital')?.weight).toBeNull();
+  });
+
+  // G 항목명만 오독, H 금액 오독, I 행 누락, J 정상 검수(오탐)
+  const nameOnly = billCase('set-0011', { ...bill, items: [{ name: '진철료', amount: 18000 }, { name: '검사료', amount: 30000 }] });
+  const amount = billCase('set-0012', { ...bill, items: [{ name: '진찰료', amount: 16000 }, { name: '검사료', amount: 30000 }] });
+  const rowMissing = billCase('set-0013', { ...bill, items: [{ name: '진찰료', amount: 18000 }] });
+  const reviewed = billCase('set-0014', bill, { route: 'NEEDS_REVIEW' });
+  const metrics = computeMetrics([nameOnly, amount, rowMissing, reviewed]);
+  const { claims } = metrics.overall;
+
+  it('자동 승인 오류율은 핵심 오독 H, I만 세고 v1은 G까지 셈', () => {
+    expect(claims.autoApproveError).toMatchObject({ numerator: 2, denominator: 3 });
+    expect(claims.coreMisread).toMatchObject({ numerator: 2, denominator: 3 });
+    expect(claims.nonCoreMisread).toMatchObject({ numerator: 1, denominator: 3 });
+    expect(claims.autoApproveErrorV1).toMatchObject({ numerator: 3, denominator: 3 });
+  });
+
+  it('두 자동 처리율: 정상 4건 중 자동 승인 3, 전체도 같은 입력이라 3/4', () => {
+    expect(claims.autoProcessingNormal).toMatchObject({ numerator: 3, denominator: 4 });
+    expect(claims.autoProcessing).toMatchObject({ numerator: 3, denominator: 4 });
+  });
+
+  it('비핵심만 틀린 claim은 오류 목록이 아니라 비핵심 목록에 기록', () => {
+    expect(metrics.autoApproveErrors.map((e) => e.setId)).toEqual(['set-0012', 'set-0013']);
+    expect(metrics.nonCoreMisreads.map((e) => [e.setId, e.kinds])).toEqual([['set-0011', []]]);
+    expect(metrics.autoApproveErrorFields.map((f) => [f.field, f.weight, f.claims])).toEqual([
+      ['items', 'CORE', 2],
+      ['items', 'NON_CORE', 1],
+    ]);
+  });
+
+  it('필드 정확도는 구분과 무관하게 items를 한 필드로 셈', () => {
+    expect(metrics.overall.fields.accuracy).toMatchObject({ numerator: 13, denominator: 16 });
+  });
+
+  it('마크다운에 비핵심 표시와 별도 표', () => {
+    const markdown = renderMarkdown(buildReport({
+      title: 't', mode: 'mock', injection: { name: '주입 없음', seed: null, rates: {} }, generatedAt: 'x', gitCommit: null,
+      dataset: { version: 'v', split: 'dev', seed: 42, referenceDate: 'd', scenarioCounts: {}, evaluatedSets: 4, claims: 4, documents: 4, levels: [1], auxiliarySets: [] },
+      model: { id: 'mock', promptVersions: { classify: 'mock-v1', extract: 'mock-v1' } }, rules: { claimDeadlineYears: 3, autoApproveLimit: 1 },
+      confidenceThreshold: 0.8, cost: { estimateMaxUsd: null, actualUsd: 0, llmCalls: 0 }, notes: [], recomputedAt: '2026-12-17T00:00:00.000Z',
+    }, metrics));
+    expect(markdown).toContain('| set-0011 | L1 | NORMAL | 비핵심 필드 오독 | ITEMIZED_BILL.items (비핵심):');
+    expect(markdown).toContain('| 자동 처리율 (정상 claim 기준) | 75.0% (3/4) |');
+    expect(markdown).toContain('| 재집계 시각 (현재 지표 정의) | 2026-12-17T00:00:00.000Z |');
   });
 });
