@@ -34,7 +34,8 @@ const { values } = parseArgs({
 const REPO_ROOT = resolve(__dirname, '../../..');
 const EVAL_OUT = join(REPO_ROOT, 'packages/eval/out');
 const RENDER_DIR = join(EVAL_OUT, 'render');
-// 문서 1건 최대 호출 수: 분류 2시도 + 추출 2회차 x 2시도 (API 오류 재시도는 응답이 없어 비용 0)
+// 문서 1건 호출 수: 기준은 분류 1회와 추출 2회차 각 1시도, 최악은 형식 재시도로 두 배
+const BASE_CALLS_PER_DOC = { classify: 1, extract: 2 };
 const MAX_CALLS_PER_DOC = { classify: 2, extract: 4 };
 
 interface EvalDoc {
@@ -162,32 +163,37 @@ async function main(): Promise<void> {
     const runBudget: BudgetSource = { name: 'EVAL_RUN_BUDGET_USD', capUsd: env.EVAL_RUN_BUDGET_USD, spentUsd: () => Promise.resolve(tally.costUsd) };
     const provider = createClaudeProvider(env, tally, [runBudget]);
 
-    // 실행 전 예상 최대 비용, 모든 시도가 형식 위반으로 재시도되고 max_tokens를 다 쓴다고 가정
+    // 실행 전 기준 추정(보정 출력 토큰, 1시도)과 최악 추정(max_tokens, 모든 시도 재시도), SPEC 7.4
     const estimates = await Promise.all(
       docs.map(async (doc) => {
-        const classify = await provider.estimateMaxCostUsd(doc.input, 'CLASSIFY');
-        const extract = await provider.estimateMaxCostUsd(doc.input, 'EXTRACT', doc.type);
-        return { doc: doc.docId, level: `L${doc.level}`, maxCalls: MAX_CALLS_PER_DOC.classify + MAX_CALLS_PER_DOC.extract, maxCost: classify * MAX_CALLS_PER_DOC.classify + extract * MAX_CALLS_PER_DOC.extract };
+        const classify = await provider.estimateCallCostUsd(doc.input, 'CLASSIFY');
+        const extract = await provider.estimateCallCostUsd(doc.input, 'EXTRACT', doc.type);
+        return {
+          doc: doc.docId,
+          level: `L${doc.level}`,
+          maxCalls: MAX_CALLS_PER_DOC.classify + MAX_CALLS_PER_DOC.extract,
+          cost: classify.calibrated * BASE_CALLS_PER_DOC.classify + extract.calibrated * BASE_CALLS_PER_DOC.extract,
+          maxCost: classify.worst * MAX_CALLS_PER_DOC.classify + extract.worst * MAX_CALLS_PER_DOC.extract,
+        };
       }),
     );
-    const estimateTotal = roundUsd(estimates.reduce((sum, row) => sum + row.maxCost, 0));
+    const estimateTotal = roundUsd(estimates.reduce((sum, row) => sum + row.cost, 0));
     const monthSpent = await tally.monthToDateCostUsd(new Date());
     const limit = Math.min(env.EVAL_RUN_BUDGET_USD, env.LLM_MONTHLY_BUDGET_USD - monthSpent);
 
     console.log(`\n모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}, 이미지 긴 변 ${env.LLM_IMAGE_MAX_EDGE}px`);
     console.log(`대상 ${docs.length}건 (세트 ${values.sets}, 단계 L${values.levels.split(',').join(', L')})`);
-    console.table(estimates.map((row) => ({ ...row, maxCost: usd(row.maxCost) })));
+    console.table(estimates.map((row) => ({ ...row, cost: usd(row.cost), maxCost: usd(row.maxCost) })));
     console.table([
-      { 항목: '예상 최대 비용', 값: usd(estimateTotal) },
+      { 항목: '기준 추정 (보정 출력 토큰, 1시도)', 값: usd(estimateTotal) },
       { 항목: '평가 1회 상한 EVAL_RUN_BUDGET_USD', 값: usd(env.EVAL_RUN_BUDGET_USD) },
       { 항목: '이번 달 누적 (llm_calls)', 값: usd(monthSpent) },
       { 항목: '월 상한 LLM_MONTHLY_BUDGET_USD', 값: usd(env.LLM_MONTHLY_BUDGET_USD) },
       { 항목: '이번 실행 허용 한도', 값: usd(limit) },
     ]);
+    // 추정은 참고용 경고, 실제 차단은 평가 1회 상한과 월 상한(누적 실비 기준)이 맡음 (SPEC 7.4)
     if (estimateTotal > limit) {
-      console.log(`예상 최대 비용 ${usd(estimateTotal)}이 허용 한도 ${usd(limit)}를 넘어 실행하지 않습니다. --sets, --levels로 대상을 줄이거나 상한을 조정하세요.`);
-      process.exitCode = 1;
-      return;
+      console.log(`경고: 기준 추정 ${usd(estimateTotal)}이 허용 한도 ${usd(limit)}를 넘습니다. 누적 실비가 한도에 닿으면 호출이 차단됩니다.`);
     }
 
     const results: DocResult[] = [];

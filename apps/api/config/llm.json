@@ -19,9 +19,10 @@
     }
   },
   "requests": {
-    "classify": { "maxTokens": 2048, "effort": "low" },
-    "extract": { "maxTokens": 4096, "effort": "low" }
+    "classify": { "maxTokens": 2048, "estimateOutputTokens": 50, "effort": "low" },
+    "extract": { "maxTokens": 4096, "estimateOutputTokens": 200, "effort": "low" }
   },
+  "outputCalibration": "estimateOutputTokens = ceil50(p95 x 1.5), llm_calls 2026-12 claude-haiku-5-5 388건 (SPEC 7.4)",
   "pricingSource": "https://platform.claude.com/docs/en/about-claude/pricing",
   "pricingCheckedAt": "2026-12-09"
 }

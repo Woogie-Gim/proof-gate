@@ -96,10 +96,9 @@ async function main(): Promise<void> {
     console.log(`\n모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}`);
     console.log(`대상 claim ${sets.length}개, 문서 ${estimate.rows.length}건 (${sets.map((set) => `${set.label.setId} ${set.label.scenario} L${set.level}`).join(', ')})`);
     printEstimate(estimate, env);
+    // 추정은 참고용 경고, 실제 차단은 자식 워커 월 상한(누적 실비 기준)이 맡음 (SPEC 7.4)
     if (estimateTotal > limit) {
-      console.log(`예상 최대 비용 ${usd(estimateTotal)}이 허용 한도 ${usd(limit)}를 넘어 실행하지 않습니다. --sets로 대상을 줄이거나 상한을 조정하세요.`);
-      process.exitCode = 1;
-      return;
+      console.log(`경고: 기준 추정 ${usd(estimateTotal)}이 허용 한도 ${usd(limit)}를 넘습니다. 누적 실비가 한도에 닿으면 호출이 차단됩니다.`);
     }
 
     await resetPipeline(ctx);

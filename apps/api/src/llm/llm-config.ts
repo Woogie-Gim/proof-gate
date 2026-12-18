@@ -13,16 +13,22 @@ export const modelPricingSchema = z.object({
     .optional(),
 });
 
-const requestSchema = z.object({
-  maxTokens: z.int().positive(),
-  effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']),
-});
+// maxTokens는 API에 보내는 안전 상한, estimateOutputTokens는 비용 추정용 실측 보정값 (SPEC 7.4)
+const requestSchema = z
+  .object({
+    maxTokens: z.int().positive(),
+    estimateOutputTokens: z.int().positive(),
+    effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']),
+  })
+  .refine((request) => request.estimateOutputTokens <= request.maxTokens, { message: 'estimateOutputTokens는 maxTokens 이하' });
 
 // apps/api/config/llm.json 형식, 모델 ID와 단가는 코드가 아니라 이 파일에서 관리
 export const llmConfigFileSchema = z.object({
   models: z.object({ small: z.string().min(1), large: z.string().min(1) }),
   pricing: z.record(z.string(), modelPricingSchema),
   requests: z.object({ classify: requestSchema, extract: requestSchema }),
+  // 보정값의 근거 메모
+  outputCalibration: z.string().optional(),
   pricingSource: z.url(),
   pricingCheckedAt: z.iso.date(),
 });

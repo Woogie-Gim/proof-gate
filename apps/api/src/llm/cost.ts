@@ -42,11 +42,49 @@ export interface CallEstimateInput {
   imageWidth: number;
   imageHeight: number;
   promptTokens: number;
-  maxTokens: number;
+  // 추정에 가정하는 출력 토큰, 기준 추정은 보정값(estimateOutputTokens), 최악 추정은 max_tokens
+  outputTokens: number;
 }
 
-// 호출 전 상한 확인용 최대 비용, 출력은 max_tokens 전부를 쓴다고 가정
+// 호출 1건의 추정 비용, 입력은 이미지 시각 토큰과 프롬프트 토큰 상한
 export function estimateMaxCost(pricing: ModelPricing, input: CallEstimateInput): number {
   const inputTokens = imageTokens(input.imageWidth, input.imageHeight) + input.promptTokens;
-  return costUsd(pricing, { inputTokens, outputTokens: input.maxTokens });
+  return costUsd(pricing, { inputTokens, outputTokens: input.outputTokens });
+}
+
+// 오름차순 정렬 후 최근접 순위 분위수, 표본이 없으면 0
+export function quantile(values: readonly number[], p: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  if (sorted.length === 0) return 0;
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))] ?? 0;
+}
+
+export interface OutputTokenStats {
+  calls: number;
+  mean: number;
+  p50: number;
+  p95: number;
+  p99: number;
+  max: number;
+}
+
+export function outputTokenStats(values: readonly number[]): OutputTokenStats {
+  const mean = values.length === 0 ? 0 : values.reduce((sum, v) => sum + v, 0) / values.length;
+  return {
+    calls: values.length,
+    mean: Math.round(mean),
+    p50: quantile(values, 0.5),
+    p95: quantile(values, 0.95),
+    p99: quantile(values, 0.99),
+    max: values.length === 0 ? 0 : Math.max(...values),
+  };
+}
+
+const CALIBRATION_MARGIN = 1.5;
+const CALIBRATION_STEP = 50;
+
+// 추정용 출력 토큰 보정값, p95 x 1.5를 50 단위로 올림하고 최소 50 (SPEC 7.4)
+export function calibratedOutputTokens(values: readonly number[]): number {
+  const raw = quantile(values, 0.95) * CALIBRATION_MARGIN;
+  return Math.max(CALIBRATION_STEP, Math.ceil(raw / CALIBRATION_STEP) * CALIBRATION_STEP);
 }

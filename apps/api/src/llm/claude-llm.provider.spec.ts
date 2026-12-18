@@ -17,7 +17,7 @@ const CONFIG: LlmConfig = {
     small: { id: 'claude-haiku-5-5', pricing: { inputPerMTok: 0.1, outputPerMTok: 0.5 } },
     large: { id: 'claude-opus-5-5', pricing: { inputPerMTok: 4, outputPerMTok: 20 } },
   },
-  requests: { classify: { maxTokens: 2048, effort: 'low' }, extract: { maxTokens: 4096, effort: 'low' } },
+  requests: { classify: { maxTokens: 2048, estimateOutputTokens: 50, effort: 'low' }, extract: { maxTokens: 4096, estimateOutputTokens: 200, effort: 'low' } },
 };
 
 const BANK_COPY = { type: 'BANK_COPY', accountHolder: '임연아', maskedAccountNumber: '648-****-***661' };
@@ -264,8 +264,8 @@ describe('비용 상한', () => {
   });
 
   it('상한 안이면 호출하고, 누적 비용이 늘어 상한에 닿으면 다음 호출을 막는다', async () => {
-    // 분류 1건 최대 추정은 약 $0.0012, 첫 호출 실비 약 $0.0022가 더해지면 다음 추정이 상한을 넘음
-    const { client, provider } = setup([message({ type: 'RECEIPT' }, { output: 4000 }), message({ type: 'RECEIPT' })], { spentBefore: 4.997, cap: 5 });
+    // 분류 1건 추정은 보정 출력 50토큰 기준 약 $0.0003, 첫 호출 실비 약 $0.0022가 더해지면 다음 추정이 상한을 넘음
+    const { client, provider } = setup([message({ type: 'RECEIPT' }, { output: 4000 }), message({ type: 'RECEIPT' })], { spentBefore: 4.9978, cap: 5 });
     expect(await provider.classify(input, CONTEXT)).toBe('RECEIPT');
     await expect(provider.classify(input, CONTEXT)).rejects.toThrow('LLM_MONTHLY_BUDGET_USD');
     expect(client.requests).toHaveLength(1);

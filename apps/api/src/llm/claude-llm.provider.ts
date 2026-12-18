@@ -47,6 +47,12 @@ export interface StructuredRequest {
   context: CallContext & CallTarget;
 }
 
+// 호출 1건 추정 비용, calibrated는 보정 출력 토큰, worst는 max_tokens 전부
+export interface CallCostEstimate {
+  calibrated: number;
+  worst: number;
+}
+
 const BACKOFF_BASE_MS = 1000;
 const BACKOFF_MAX_MS = 30_000;
 
@@ -116,10 +122,9 @@ export class ClaudeLlmProvider implements LlmProvider {
     return this.callStructured(this.smallRequest('EXTRACT', input, context, type));
   }
 
-  // 호출하지 않고 첫 시도 1회의 최대 추정 비용만 계산, 평가 스크립트의 실행 전 예상 비용 표시에 사용
-  async estimateMaxCostUsd(input: LlmInput, step: LlmStep, type?: DocumentType): Promise<number> {
-    const prepared = await this.prepare(this.smallRequest(step, input, { attempt: 1, documentId: null }, type));
-    return prepared.estimate;
+  // 호출하지 않고 시도 1회의 추정 비용만 계산, 기준은 보정 출력 토큰, 최악은 max_tokens 전부 (SPEC 7.4)
+  async estimateCallCostUsd(input: LlmInput, step: LlmStep, type?: DocumentType): Promise<CallCostEstimate> {
+    return (await this.prepare(this.smallRequest(step, input, { attempt: 1, documentId: null }, type))).costs;
   }
 
   // 소형 모델 분류, 추출 요청 구성
@@ -203,13 +208,17 @@ export class ClaudeLlmProvider implements LlmProvider {
         },
       ],
     };
-    const estimate = estimateMaxCost(model.pricing, {
+    const base = {
       imageWidth: image.width,
       imageHeight: image.height,
       promptTokens: textTokenUpperBound(request.system + text + JSON.stringify(jsonSchema)),
-      maxTokens: request.request.maxTokens,
-    });
-    return { model, params, estimate };
+    };
+    const costs: CallCostEstimate = {
+      calibrated: estimateMaxCost(model.pricing, { ...base, outputTokens: request.request.estimateOutputTokens }),
+      worst: estimateMaxCost(model.pricing, { ...base, outputTokens: request.request.maxTokens }),
+    };
+    // 호출 전 상한 확인은 보정 추정 기준, 초과 폭은 호출 1건의 최악과 보정 차이 이내
+    return { model, params, estimate: costs.calibrated, costs };
   }
 
   private async assertBudgets(estimateUsd: number): Promise<void> {

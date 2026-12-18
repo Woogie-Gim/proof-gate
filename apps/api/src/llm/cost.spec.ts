@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { costUsd, estimateMaxCost, imageTokens, roundUsd } from './cost';
+import { calibratedOutputTokens, costUsd, estimateMaxCost, imageTokens, outputTokenStats, quantile, roundUsd } from './cost';
 import type { ModelPricing } from './llm-config';
 
 const HAIKU: ModelPricing = {
@@ -38,13 +38,40 @@ describe('imageTokens', () => {
 });
 
 describe('estimateMaxCost', () => {
-  it('이미지와 프롬프트 토큰 입력 비용에 max_tokens 전부의 출력 비용을 더한다', () => {
-    const estimate = estimateMaxCost(HAIKU, { imageWidth: 1061, imageHeight: 1500, promptTokens: 948, maxTokens: 4096 });
+  it('이미지와 프롬프트 토큰 입력 비용에 가정한 출력 토큰 비용을 더한다', () => {
+    const estimate = estimateMaxCost(HAIKU, { imageWidth: 1061, imageHeight: 1500, promptTokens: 948, outputTokens: 4096 });
     expect(estimate).toBe(roundUsd((3000 * 0.1 + 4096 * 0.5) / 1_000_000));
   });
 
-  it('실제 사용량이 max_tokens 이하이면 실제 비용은 추정 이하다', () => {
-    const estimate = estimateMaxCost(HAIKU, { imageWidth: 1061, imageHeight: 1500, promptTokens: 948, maxTokens: 4096 });
+  it('실제 사용량이 가정 이하이면 실제 비용은 추정 이하다', () => {
+    const estimate = estimateMaxCost(HAIKU, { imageWidth: 1061, imageHeight: 1500, promptTokens: 948, outputTokens: 4096 });
     expect(costUsd(HAIKU, { inputTokens: 2900, outputTokens: 4000 })).toBeLessThanOrEqual(estimate);
+  });
+});
+
+describe('quantile, outputTokenStats', () => {
+  it('최근접 순위 분위수를 쓴다', () => {
+    const values = Array.from({ length: 100 }, (_, i) => i + 1);
+    expect(quantile(values, 0.5)).toBe(50);
+    expect(quantile(values, 0.95)).toBe(95);
+    expect(quantile([3, 1, 2], 1)).toBe(3);
+    expect(quantile([], 0.95)).toBe(0);
+  });
+
+  it('평균, 분위수, 최대를 함께 낸다', () => {
+    expect(outputTokenStats([10, 20, 30, 1000])).toEqual({ calls: 4, mean: 265, p50: 20, p95: 1000, p99: 1000, max: 1000 });
+  });
+});
+
+describe('calibratedOutputTokens', () => {
+  it('p95 x 1.5를 50 단위로 올림한다', () => {
+    const extract = [...Array.from({ length: 95 }, () => 100), ...Array.from({ length: 5 }, () => 1754)];
+    expect(calibratedOutputTokens(extract)).toBe(150);
+    expect(calibratedOutputTokens(Array.from({ length: 100 }, () => 127))).toBe(200);
+  });
+
+  it('최소 50이다', () => {
+    expect(calibratedOutputTokens([16, 20])).toBe(50);
+    expect(calibratedOutputTokens([])).toBe(50);
   });
 });

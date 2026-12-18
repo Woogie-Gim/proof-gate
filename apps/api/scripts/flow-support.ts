@@ -218,12 +218,15 @@ export async function adoptedExtract(ctx: FlowContext, fileHash: string, model: 
   return row?.status === 'SUCCEEDED' ? extractResultSchema.parse(row.result) : null;
 }
 
-// 문서 1건 최대 호출 수: 분류 2시도 + 추출 2회차 x 2시도 (API 오류 재시도는 응답이 없어 비용 0)
+// 문서 1건 호출 수: 기준은 분류 1회와 추출 2회차 각 1시도, 최악은 형식 재시도로 두 배 (API 오류 재시도는 응답이 없어 비용 0)
+export const BASE_CALLS_PER_DOC = { classify: 1, extract: 2 };
 export const MAX_CALLS_PER_DOC = { classify: 2, extract: 4 };
 
 export interface RunEstimate {
-  rows: { doc: string; level: string; maxCost: number }[];
+  // cost는 기준 추정(보정 출력 토큰, 1시도), maxCost는 최악 추정(max_tokens 전부, 모든 시도 재시도)
+  rows: { doc: string; level: string; cost: number; maxCost: number }[];
   estimateTotal: number;
+  worstTotal: number;
   monthSpent: number;
   limit: number;
 }
@@ -232,7 +235,7 @@ export function usd(value: number): string {
   return `$${roundUsd(value).toFixed(6)}`;
 }
 
-// 실행 전 예상 최대 비용과 이번 실행 허용 한도, 모든 시도가 형식 위반으로 재시도되고 max_tokens를 다 쓴다고 가정
+// 실행 전 기준 추정과 최악 추정, 이번 실행 허용 한도 (SPEC 7.4 보정, 6.6)
 export async function estimateRunCost(
   provider: ReturnType<typeof createClaudeProvider>,
   store: LlmCallStore,
@@ -243,33 +246,40 @@ export async function estimateRunCost(
   for (const set of sets) {
     for (const file of set.files) {
       const input = { fileHash: file.fileHash, bytes: file.bytes, mimeType: 'image/png' };
-      const classify = await provider.estimateMaxCostUsd(input, 'CLASSIFY');
-      const extract = await provider.estimateMaxCostUsd(input, 'EXTRACT', file.fields.type);
-      rows.push({ doc: file.docId, level: `L${set.level}`, maxCost: classify * MAX_CALLS_PER_DOC.classify + extract * MAX_CALLS_PER_DOC.extract });
+      const classify = await provider.estimateCallCostUsd(input, 'CLASSIFY');
+      const extract = await provider.estimateCallCostUsd(input, 'EXTRACT', file.fields.type);
+      rows.push({
+        doc: file.docId,
+        level: `L${set.level}`,
+        cost: classify.calibrated * BASE_CALLS_PER_DOC.classify + extract.calibrated * BASE_CALLS_PER_DOC.extract,
+        maxCost: classify.worst * MAX_CALLS_PER_DOC.classify + extract.worst * MAX_CALLS_PER_DOC.extract,
+      });
     }
   }
-  const estimateTotal = roundUsd(rows.reduce((sum, row) => sum + row.maxCost, 0));
+  const estimateTotal = roundUsd(rows.reduce((sum, row) => sum + row.cost, 0));
+  const worstTotal = roundUsd(rows.reduce((sum, row) => sum + row.maxCost, 0));
   const monthSpent = await store.monthToDateCostUsd(new Date());
   const limit = roundUsd(Math.min(env.EVAL_RUN_BUDGET_USD, env.LLM_MONTHLY_BUDGET_USD - monthSpent));
-  return { rows, estimateTotal, monthSpent, limit };
+  return { rows, estimateTotal, worstTotal, monthSpent, limit };
 }
 
 const ESTIMATE_ROW_LIMIT = 40;
 
 export function printEstimate(estimate: RunEstimate, env: Env): void {
   if (estimate.rows.length <= ESTIMATE_ROW_LIMIT) {
-    console.table(estimate.rows.map((row) => ({ ...row, maxCost: usd(row.maxCost) })));
+    console.table(estimate.rows.map((row) => ({ ...row, cost: usd(row.cost), maxCost: usd(row.maxCost) })));
   } else {
     // 문서가 많으면 단계별 합계만
-    const byLevel = new Map<string, { 문서: number; maxCost: number }>();
+    const byLevel = new Map<string, { 문서: number; cost: number; maxCost: number }>();
     for (const row of estimate.rows) {
-      const entry = byLevel.get(row.level) ?? { 문서: 0, maxCost: 0 };
-      byLevel.set(row.level, { 문서: entry.문서 + 1, maxCost: entry.maxCost + row.maxCost });
+      const entry = byLevel.get(row.level) ?? { 문서: 0, cost: 0, maxCost: 0 };
+      byLevel.set(row.level, { 문서: entry.문서 + 1, cost: entry.cost + row.cost, maxCost: entry.maxCost + row.maxCost });
     }
-    console.table(Object.fromEntries([...byLevel].map(([level, entry]) => [level, { 문서: entry.문서, maxCost: usd(entry.maxCost) }])));
+    console.table(Object.fromEntries([...byLevel].map(([level, entry]) => [level, { 문서: entry.문서, cost: usd(entry.cost), maxCost: usd(entry.maxCost) }])));
   }
   console.table([
-    { 항목: '예상 최대 비용', 값: usd(estimate.estimateTotal) },
+    { 항목: '기준 추정 (보정 출력 토큰, 1시도)', 값: usd(estimate.estimateTotal) },
+    { 항목: '최악 추정 (max_tokens, 재시도)', 값: usd(estimate.worstTotal) },
     { 항목: '이번 실행 상한 EVAL_RUN_BUDGET_USD', 값: usd(env.EVAL_RUN_BUDGET_USD) },
     { 항목: '이번 달 누적 (llm_calls)', 값: usd(estimate.monthSpent) },
     { 항목: '월 상한 LLM_MONTHLY_BUDGET_USD', 값: usd(env.LLM_MONTHLY_BUDGET_USD) },

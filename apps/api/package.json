@@ -15,6 +15,7 @@
     "db:migrate": "prisma migrate dev",
     "db:check": "tsx scripts/db-check.ts",
     "s3:check": "tsx scripts/s3-check.ts",
+    "llm:usage": "tsx scripts/llm-usage.ts",
     "flow:check": "nest build && tsx scripts/flow-check.ts",
     "eval:real": "tsx scripts/eval-real.ts",
     "flow:real": "nest build && tsx scripts/flow-real.ts",
