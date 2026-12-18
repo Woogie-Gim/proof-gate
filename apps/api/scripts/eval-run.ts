@@ -42,7 +42,16 @@ import { z } from 'zod';
 import { type Env, envSchema } from '../src/config/env';
 import { createClaudeProvider } from '../src/llm/claude-provider.factory';
 import { roundUsd } from '../src/llm/cost';
-import { INJECTION_RATE, type InjectionConfig, NO_INJECTION, planInjections, uniformRates } from '../src/llm/error-injection';
+import {
+  describeRates,
+  INJECTION_PROFILES,
+  INJECTION_RATE,
+  type InjectionConfig,
+  type InjectionProfile,
+  injectionProfile,
+  NO_INJECTION,
+  planInjections,
+} from '../src/llm/error-injection';
 import { PrismaLlmCallStore } from '../src/llm/llm-call-ledger';
 import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
 import { MockLlmProvider } from '../src/llm/mock-llm.provider';
@@ -77,6 +86,7 @@ import {
 // 로컬 Postgres, Redis, SeaweedFS와 렌더 결과가 필요하고 파이프라인 테이블을 비우므로 pnpm run check와 CI에는 넣지 않음
 // 예: pnpm --filter api eval:run -- --docs
 //     pnpm --filter api eval:run -- --stress --docs
+//     pnpm --filter api eval:run -- --injection uniform --skip-none   (이전 균등 0.03 비교, SPEC 7.3)
 //     pnpm --filter api eval:run -- --split holdout --docs   (최종 리포트 전용, SPEC 6.8)
 //     pnpm --filter api eval:run -- --mode real --levels 1 --per-scenario 1 --limit 2 --dry-run
 //     pnpm --filter api eval:run -- --mode real --levels 1,2,3 --sample <표본 매니페스트> --fit-budget --dry-run   (SPEC 6.6 실모델 표본)
@@ -92,8 +102,10 @@ const { values } = parseArgs({
     sets: { type: 'string' },
     'per-scenario': { type: 'string' },
     limit: { type: 'string' },
-    rate: { type: 'string', default: String(INJECTION_RATE.realistic) },
+    injection: { type: 'string', default: 'realistic' },
+    rate: { type: 'string', default: String(INJECTION_RATE.uniform) },
     stress: { type: 'boolean', default: false },
+    'skip-none': { type: 'boolean', default: false },
     seed: { type: 'string', default: '42' },
     port: { type: 'string', default: '3103' },
     timeout: { type: 'string', default: '600' },
@@ -122,7 +134,9 @@ const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
 const routeSchema = z.enum(['AUTO_APPROVED', 'NEEDS_REVIEW']);
 
 interface EvalRun {
-  key: 'none' | 'injected' | 'stress' | 'real';
+  key: 'none' | 'injected' | 'uniform' | 'stress' | 'real';
+  // 모의 주입 프로필 이름, 주입 없음과 실모델은 null
+  profile: InjectionProfile | null;
   name: string;
   // 모의 모드 주입 설정, 실모델은 null
   injection: InjectionConfig | null;
@@ -314,7 +328,7 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
           predictedType,
           fields: extract?.fields ?? null,
           reasons: doc.reasons,
-          injected: run.injection === null ? [] : planInjections(run.injection, doc.fileHash),
+          injected: run.injection === null ? [] : planInjections(run.injection, doc.fileHash, set.level),
           ...(MODE === 'real' ? await documentDetail(ctx, doc.documentId, extract) : {}),
         });
       }
@@ -465,32 +479,39 @@ async function main(): Promise<void> {
       // 전 단계 PNG 해시로 픽스처 인덱스 작성, 모의 제공자는 해시로 정답을 찾음
       const index: MockFixtureIndex = {};
       for (const set of allSets) {
-        for (const file of set.files) index[file.fileHash] = { setId: set.label.setId, docId: file.docId, fields: file.fields };
+        for (const file of set.files) index[file.fileHash] = { setId: set.label.setId, docId: file.docId, level: set.level, fields: file.fields };
       }
       await writeFile(FIXTURES_PATH, `${JSON.stringify(index)}\n`);
       const mock = new MockLlmProvider({}, NO_INJECTION);
       stepModel = { model: mock.model, promptVersion: mock.promptVersions.extract };
       model = { id: mock.model, promptVersions: mock.promptVersions };
+      const seed = Number(values.seed);
+      const profile = z.enum(INJECTION_PROFILES).parse(values.injection);
       const rate = z.coerce.number().min(0).max(1).parse(values.rate);
-      const injected: InjectionConfig = { seed: Number(values.seed), rates: uniformRates(rate) };
-      const stress: InjectionConfig = { seed: Number(values.seed), rates: uniformRates(INJECTION_RATE.stress) };
-      const mockRun = (key: EvalRun['key'], name: string, cfg: InjectionConfig): EvalRun => ({
-        key,
-        name,
-        injection: cfg,
-        childEnv: {
-          MOCK_LLM: 'true',
-          MOCK_FIXTURES_PATH: FIXTURES_PATH,
-          MOCK_ERROR_SEED: String(cfg.seed),
-          MOCK_ERROR_RATE_VALUE_CHANGE: String(cfg.rates.valueChange),
-          MOCK_ERROR_RATE_NULL_FIELD: String(cfg.rates.nullField),
-          MOCK_ERROR_RATE_FORMAT: String(cfg.rates.formatViolation),
-          MOCK_ERROR_RATE_RUN_MISMATCH: String(cfg.rates.runMismatch),
-          MOCK_ERROR_RATE_MISCLASSIFY: String(cfg.rates.misclassify),
-        },
-      });
-      runs = [mockRun('none', '주입 없음', NO_INJECTION), mockRun('injected', '주입 있음', injected)];
-      if (values.stress) runs.push(mockRun('stress', '스트레스 주입', stress));
+      // uniform은 비율을 바꿀 수 있도록 종류별 환경변수로, 나머지는 프로필 이름으로 워커에 넘김 (SPEC 7.3)
+      const mockRun = (key: EvalRun['key'], name: string, runProfile: InjectionProfile | null): EvalRun => {
+        const cfg = runProfile === null ? NO_INJECTION : injectionProfile(runProfile, seed, rate);
+        return {
+          key,
+          name,
+          profile: runProfile,
+          injection: cfg,
+          childEnv: {
+            MOCK_LLM: 'true',
+            MOCK_FIXTURES_PATH: FIXTURES_PATH,
+            MOCK_ERROR_SEED: String(cfg.seed),
+            MOCK_INJECTION_PROFILE: runProfile === null || runProfile === 'uniform' ? '' : runProfile,
+            MOCK_ERROR_RATE_VALUE_CHANGE: String(cfg.rates.valueChange),
+            MOCK_ERROR_RATE_NULL_FIELD: String(cfg.rates.nullField),
+            MOCK_ERROR_RATE_FORMAT: String(cfg.rates.formatViolation),
+            MOCK_ERROR_RATE_RUN_MISMATCH: String(cfg.rates.runMismatch),
+            MOCK_ERROR_RATE_MISCLASSIFY: String(cfg.rates.misclassify),
+          },
+        };
+      };
+      runs = values['skip-none'] ? [] : [mockRun('none', '주입 없음', null)];
+      runs.push(profile === 'uniform' ? mockRun('uniform', `균등 주입 ${rate}`, 'uniform') : mockRun('injected', `주입 있음 (${profile})`, profile));
+      if (values.stress) runs.push(mockRun('stress', '스트레스 주입', 'stress'));
     } else {
       const store = new PrismaLlmCallStore(ctx.prisma);
       const provider = createClaudeProvider(env, store);
@@ -555,6 +576,7 @@ async function main(): Promise<void> {
       runs = [{
         key: 'real',
         name: '실모델',
+        profile: null,
         injection: null,
         childEnv: { MOCK_LLM: 'false', LLM_MONTHLY_BUDGET_USD: String(roundUsd(estimate.monthSpent + estimate.limit)) },
       }];
@@ -599,7 +621,7 @@ async function main(): Promise<void> {
         injection: {
           name: run.name,
           seed: run.injection === null || run.injection === NO_INJECTION ? null : run.injection.seed,
-          rates: run.injection === null || run.injection === NO_INJECTION ? {} : run.injection.rates,
+          rates: run.injection === null || run.injection === NO_INJECTION ? {} : describeRates(run.injection),
         },
         generatedAt: new Date().toISOString(),
         gitCommit: commit,
@@ -637,7 +659,7 @@ async function main(): Promise<void> {
       }
       const report = buildReport(meta, computeMetrics(cases));
       printSummary(report);
-      const analysis = MODE === 'real' ? analyzeRealRun(cases, { mockRate: INJECTION_RATE.realistic }) : null;
+      const analysis = MODE === 'real' ? analyzeRealRun(cases, { mockRate: INJECTION_RATE.uniform }) : null;
       const written = await saveReport(report, run, cases, analysis);
       if (MODE === 'real') await checkKeyExposure(written);
     }

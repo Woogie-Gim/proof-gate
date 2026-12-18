@@ -10,7 +10,12 @@ import {
   INJECTION_RATE,
   type InjectionConfig,
   NO_INJECTION,
+  changeMaskCount,
+  confuseVowel,
+  describeRates,
+  injectionProfile,
   perturb,
+  rateFor,
   uniformRates,
   planInjections,
 } from './error-injection';
@@ -136,13 +141,93 @@ describe('오류 종류별 동작', () => {
 });
 
 describe('주입 비율 설정', () => {
-  it('현실화 기본은 종류별 3%, 스트레스는 이전 비율 0.15', () => {
-    expect(INJECTION_RATE).toEqual({ realistic: 0.03, stress: 0.15 });
+  it('균등 비교용은 종류별 3%, 스트레스는 0.15', () => {
+    expect(INJECTION_RATE).toEqual({ uniform: 0.03, stress: 0.15 });
   });
 
   it('uniformRates는 모든 종류에 같은 비율', () => {
-    const rates = uniformRates(INJECTION_RATE.realistic);
+    const rates = uniformRates(INJECTION_RATE.uniform);
     expect(Object.keys(rates).sort()).toEqual([...ERROR_KINDS].sort());
     expect(new Set(Object.values(rates))).toEqual(new Set([0.03]));
+  });
+});
+
+describe('realistic 변형과 단계별 비율 (SPEC 7.3)', () => {
+  it('모음 혼동은 같은 길이에서 음절 하나의 중성만 바꾼다', () => {
+    const rng = createRng(3);
+    const decompose = (char: string) => {
+      const offset = (char.codePointAt(0) ?? 0) - 0xac00;
+      return { cho: Math.floor(offset / 588), jung: Math.floor(offset / 28) % 21, jong: offset % 28 };
+    };
+    for (const name of ['권혜솔', '온울내과의원', '자새안과의원', '장진솔']) {
+      for (let i = 0; i < 50; i++) {
+        const changed = confuseVowel(name, rng);
+        expect([...changed]).toHaveLength([...name].length);
+        const diffs = [...name].flatMap((char, index) => (char === [...changed][index] ? [] : [index]));
+        expect(diffs).toHaveLength(1);
+        const before = decompose([...name][diffs[0] ?? 0] ?? '');
+        const after = decompose([...changed][diffs[0] ?? 0] ?? '');
+        expect({ cho: after.cho, jong: after.jong }).toEqual({ cho: before.cho, jong: before.jong });
+        expect(after.jung).not.toBe(before.jung);
+      }
+    }
+  });
+
+  it('마스킹 * 개수만 하나 바꾸고 보이는 숫자는 유지한다', () => {
+    const rng = createRng(5);
+    for (let i = 0; i < 100; i++) {
+      const changed = changeMaskCount('518-****-***524', rng);
+      expect(changed.replace(/\D/g, '')).toBe('518524');
+      expect(Math.abs(changed.length - '518-****-***524'.length)).toBe(1);
+    }
+  });
+
+  it('단계별 비율이 있으면 그 단계 값, 없으면 기본 비율', () => {
+    const config: InjectionConfig = { seed: 1, rates: uniformRates(0.01), levelRates: { 3: { ...uniformRates(0.01), runMismatch: 0.25 } } };
+    expect(rateFor(config, 'runMismatch', 3)).toBe(0.25);
+    expect(rateFor(config, 'runMismatch', 1)).toBe(0.01);
+    expect(rateFor(config, 'runMismatch', undefined)).toBe(0.01);
+  });
+
+  it('realistic 값 변경은 numericShare 0이면 문자열 필드만 바꾼다', () => {
+    const config: InjectionConfig = { seed: 42, rates: { ...NO_INJECTION.rates, valueChange: 1 }, style: 'realistic', numericShare: 0 };
+    for (const { fileHash, truth } of docs.slice(0, 300)) {
+      const out = extractWithInjection(config, fileHash, truth, 1, 1) as Record<string, unknown>;
+      const changed = Object.keys(truth).filter((key) => JSON.stringify(out[key]) !== JSON.stringify((truth as Record<string, unknown>)[key]));
+      expect(changed).toHaveLength(1);
+      const value = (truth as Record<string, unknown>)[changed[0] ?? ''];
+      expect(typeof value === 'string' && !/^\d{4}-\d{2}-\d{2}$/.test(value)).toBe(true);
+      expect(isValid(out, truth)).toBe(true);
+    }
+  });
+
+  it('같은 파일이라도 단계 비율에 따라 주입 여부가 달라지고 결정적이다', () => {
+    const config: InjectionConfig = { seed: 42, rates: { ...NO_INJECTION.rates }, levelRates: { 3: { ...NO_INJECTION.rates, runMismatch: 1 } } };
+    const { fileHash } = docs[0] ?? { fileHash: '' };
+    expect(planInjections(config, fileHash, 1)).toEqual([]);
+    expect(planInjections(config, fileHash, 3)).toEqual(['runMismatch']);
+  });
+});
+
+describe('주입 프로필', () => {
+  it('realistic은 단계별 비율과 문자열 위주 변형, L3 회차 불일치가 가장 높음', () => {
+    const config = injectionProfile('realistic', 42);
+    expect(config.style).toBe('realistic');
+    expect(rateFor(config, 'runMismatch', 3)).toBeGreaterThan(rateFor(config, 'runMismatch', 1));
+    expect(rateFor(config, 'misclassify', 2)).toBeLessThan(0.01);
+    expect(describeRates(config)['L3 runMismatch']).toBe(0.138);
+  });
+
+  it('uniform은 기존 균등 비율이고 stress는 0.15', () => {
+    expect(injectionProfile('uniform', 42).rates).toEqual(uniformRates(0.03));
+    expect(injectionProfile('uniform', 42, 0.05).rates).toEqual(uniformRates(0.05));
+    expect(injectionProfile('stress', 42).rates).toEqual(uniformRates(0.15));
+    expect(describeRates(injectionProfile('uniform', 42))).toEqual(uniformRates(0.03));
+  });
+
+  it('realistic L3 관측 회차 불일치 비율이 설정값 ±3%p 이내', () => {
+    const config = injectionProfile('realistic', 42);
+    const hits = docs.filter(({ fileHash }) => planInjections(config, fileHash, 3).includes('runMismatch')).length;
+    expect(Math.abs(hits / DOC_COUNT - 0.138)).toBeLessThan(0.03);
   });
 });

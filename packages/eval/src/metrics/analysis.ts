@@ -438,7 +438,7 @@ export function renderAnalysisMarkdown(analysis: RealAnalysis): string {
         ),
     '### 모의 주입 종류와 실측 비교 (문서당)',
     markdownTable(
-      ['종류', '실측 문서 비율', ...levels.map((l) => `${l}`), '모의 가정'],
+      ['종류', '실측 문서 비율', ...levels.map((l) => `${l}`), '이전 모의 가정 (균등)'],
       analysis.injectionAnalogs.map((a) => [
         ANALOG_LABELS[a.kind],
         a.documents.display,

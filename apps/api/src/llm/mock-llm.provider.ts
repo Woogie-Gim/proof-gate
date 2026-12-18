@@ -16,7 +16,10 @@ export class MockLlmProvider implements LlmProvider {
   ) {}
 
   classify(input: LlmInput, _context: CallContext): Promise<unknown> {
-    return this.respond(() => classifyWithInjection(this.injection, input.fileHash, this.fixtureFor(input.fileHash).fields.type));
+    return this.respond(() => {
+      const fixture = this.fixtureFor(input.fileHash);
+      return classifyWithInjection(this.injection, input.fileHash, fixture.fields.type, fixture.level);
+    });
   }
 
   // 실제 유형과 다른 유형을 요청받으면 그 스키마의 필드를 모두 null로 반환
@@ -27,7 +30,7 @@ export class MockLlmProvider implements LlmProvider {
         const keys = Object.keys(documentSchemas[type].shape).filter((key) => key !== 'type');
         return { type, ...Object.fromEntries(keys.map((key) => [key, null])) };
       }
-      return extractWithInjection(this.injection, input.fileHash, fixture.fields, runNo, context.attempt);
+      return extractWithInjection(this.injection, input.fileHash, fixture.fields, runNo, context.attempt, fixture.level);
     });
   }
 

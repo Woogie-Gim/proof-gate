@@ -42,6 +42,8 @@ export const envSchema = z.object({
   MOCK_ERROR_RATE_FORMAT: rateSchema,
   MOCK_ERROR_RATE_RUN_MISMATCH: rateSchema,
   MOCK_ERROR_RATE_MISCLASSIFY: rateSchema,
+  // 주면 종류별 비율 대신 프로필의 단계별 비율과 변형 사용, 빈 문자열은 미설정 (SPEC 7.3)
+  MOCK_INJECTION_PROFILE: z.preprocess((value) => (value === '' ? undefined : value), z.enum(['realistic', 'uniform', 'stress']).optional()),
   // settings.confidence_threshold가 없을 때 쓰는 문서 신뢰도 임계값
   CONFIDENCE_THRESHOLD_DEFAULT: z.coerce.number().min(0).max(1).default(0.8),
   // R-04 청구 기한(년)과 R-05 자동 승인 한도(원), SPEC 4.1 가안

@@ -3,14 +3,18 @@ import { ConfigService } from '@nestjs/config';
 import type { Env } from '../config/env';
 import { PrismaService } from '../prisma/prisma.service';
 import { createClaudeProvider } from './claude-provider.factory';
-import type { InjectionConfig } from './error-injection';
+import { type InjectionConfig, injectionProfile } from './error-injection';
 import { PrismaLlmCallStore } from './llm-call-ledger';
 import { LLM_PROVIDER, type LlmProvider } from './llm.types';
 import { loadMockFixtures } from './mock-fixtures';
 import { MockLlmProvider } from './mock-llm.provider';
 
-// env의 시드와 종류별 비율로 오류 주입 설정 구성
+// env의 프로필 또는 시드와 종류별 비율로 오류 주입 설정 구성
 export function injectionConfigFromEnv(config: ConfigService<Env, true>): InjectionConfig {
+  const profile = config.get('MOCK_INJECTION_PROFILE', { infer: true });
+  if (profile !== undefined) {
+    return injectionProfile(profile, config.get('MOCK_ERROR_SEED', { infer: true }));
+  }
   return {
     seed: config.get('MOCK_ERROR_SEED', { infer: true }),
     rates: {

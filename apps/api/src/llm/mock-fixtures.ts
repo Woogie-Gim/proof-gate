@@ -6,6 +6,8 @@ import { z } from 'zod';
 export const mockFixtureSchema = z.object({
   setId: z.string().min(1),
   docId: z.string().min(1),
+  // 렌더 열화 단계, 단계별 주입 비율에 사용 (SPEC 7.3)
+  level: z.int().min(1).max(3).optional(),
   fields: extractedDocumentSchema,
 });
 
