@@ -21,9 +21,9 @@
   "requests": {
     "classify": { "maxTokens": 2048, "estimateOutputTokens": 50, "effort": "low" },
     "extract": { "maxTokens": 4096, "estimateOutputTokens": 200, "effort": "low" },
-    "judge": { "maxTokens": 2048, "estimateOutputTokens": 2048, "effort": "low" }
+    "judge": { "maxTokens": 2048, "estimateOutputTokens": 150, "effort": "low" }
   },
-  "outputCalibration": "estimateOutputTokens = ceil50(p95 x 1.5), llm_calls 2026-12 claude-haiku-5-5 388건 (SPEC 7.4), judge는 실측 전이라 maxTokens와 같게 둠",
+  "outputCalibration": "estimateOutputTokens = ceil50(p95 x 1.5), llm_calls 2026-12 claude-haiku-5-5 388건 (SPEC 7.4), judge는 claude-opus-5-5 판정 39건 p95 77로 같은 규칙 (SPEC 7.4)",
   "pricingSource": "https://platform.claude.com/docs/en/about-claude/pricing",
   "pricingCheckedAt": "2026-12-18"
 }

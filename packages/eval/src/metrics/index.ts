@@ -7,3 +7,4 @@ export * from './ratio.js';
 export * from './report.js';
 export * from './types.js';
 export * from './merge.js';
+export * from './judge-eval.js';
