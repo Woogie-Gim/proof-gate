@@ -92,6 +92,29 @@ describe('analyzeRealRun 손계산 3 claim', () => {
     expect(analysis.formatRetry).toMatchObject({ numerator: 1, denominator: 6 });
   });
 
+  it('불일치 필드 목록과 필드별 수, 단계별 주입 대응 비율', () => {
+    expect(analysis.mismatches).toEqual([
+      {
+        setId: 'set-0002',
+        level: 2,
+        docId: 'set-0002-CLAIM_FORM',
+        documentType: 'CLAIM_FORM',
+        field: 'claimAmount',
+        expected: 48000,
+        run1: 4800,
+        run2: 48000,
+        run1Correct: false,
+        run2Correct: true,
+      },
+    ]);
+    const amount = analysis.mismatchByField.find((s) => s.documentType === 'CLAIM_FORM' && s.field === 'claimAmount');
+    expect(amount?.mismatched.display).toBe('50.0% (1/2)');
+    expect(amount?.neitherCorrect).toBe(0);
+    const runMismatch = (level: string) => analysis.injectionAnalogsByLevel[level]?.find((a) => a.kind === 'runMismatch')?.documents.display;
+    expect(runMismatch('L1')).toBe('0.0% (0/2)');
+    expect(runMismatch('L2')).toBe('50.0% (1/2)');
+  });
+
   it('마크다운 부록에 일치 표와 대표 사례', () => {
     const markdown = renderAnalysisMarkdown(analysis);
     expect(markdown).toContain('| 전체 | 11 | 90.9% (10/11) | 10.0% (1/10) | 50.0% (1/2) |');

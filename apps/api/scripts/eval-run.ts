@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import {
   analyzeRealRun,
   assertInSplit,
+  completedSets,
   assertTuningInput,
   buildReport,
   type ClaimSetLabel,
@@ -19,11 +20,14 @@ import {
   type EvalReport,
   HOLDOUT_WARNING,
   manifestMismatches,
+  mergeCases,
+  parseEvalCases,
   renderMarkdown,
   type RealAnalysis,
   renderAnalysisMarkdown,
   type ReportMeta,
   reportTitle,
+  resumeMismatches,
   type SampleManifest,
   sampleManifestSchema,
   scriptArgs,
@@ -97,6 +101,7 @@ const { values } = parseArgs({
     'dry-run': { type: 'boolean', default: false },
     sample: { type: 'string' },
     'fit-budget': { type: 'boolean', default: false },
+    resume: { type: 'string' },
   },
 });
 
@@ -110,6 +115,7 @@ const PER_SCENARIO = values['per-scenario'] === undefined ? (SMALL_REAL_DEFAULT 
 const LIMIT = values.limit === undefined ? (SMALL_REAL_DEFAULT ? 2 : undefined) : z.coerce.number().int().positive().parse(values.limit);
 const FIT_BUDGET = values['fit-budget'];
 if (FIT_BUDGET && MODE !== 'real') throw new Error('--fit-budget은 실모델 모드 전용');
+if (values.resume !== undefined && MODE !== 'real') throw new Error('--resume은 실모델 모드 전용');
 const PORT = Number(values.port);
 const TIMEOUT_MS = Number(values.timeout) * 1000;
 const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
@@ -168,6 +174,23 @@ async function loadSample(splitManifest: SplitManifest): Promise<SampleManifest 
   }
   assertTuningInput(sample.sets, splitManifest);
   return sample;
+}
+
+interface PreviousRun {
+  path: string;
+  meta: ReportMeta;
+  cases: EvalCase[];
+}
+
+// 이어 실행할 이전 리포트와 claim 원자료, meta는 원 실행 기록을 그대로 씀 (SPEC 6.6 이어 실행)
+async function loadPrevious(): Promise<PreviousRun | null> {
+  if (values.resume === undefined) return null;
+  const path = [values.resume, join(REPO_ROOT, values.resume)].find((candidate) => existsSync(candidate));
+  if (path === undefined || !path.endsWith('.json')) throw new Error(`이전 리포트 없음: ${values.resume}`);
+  const casesPath = path.replace(/(\.recomputed)?\.json$/, '.cases.json');
+  if (!existsSync(casesPath)) throw new Error(`이전 claim 원자료 없음: ${casesPath}`);
+  const stored = z.object({ meta: z.looseObject({ mode: z.literal('real'), generatedAt: z.string() }) }).parse(JSON.parse(await readFile(path, 'utf8')));
+  return { path, meta: stored.meta as unknown as ReportMeta, cases: parseEvalCases(JSON.parse(await readFile(casesPath, 'utf8'))) };
 }
 
 // 분할 안에서 표본 또는 --sets, --per-scenario, 그리고 --limit 순으로 대상 세트를 우선순위 순서대로 고름
@@ -405,7 +428,18 @@ async function main(): Promise<void> {
     const allLabels = await Promise.all((await readRenderedSetIds()).map(readLabel));
     const sample = await loadSample(splitManifest);
     const inSplit = selectSplit(allLabels, splitManifest, SPLIT);
-    const picked = pickSets(inSplit, splitManifest, sample);
+    const previous = await loadPrevious();
+    let picked = pickSets(inSplit, splitManifest, sample);
+    let resumeNote: string | null = null;
+    if (previous !== null) {
+      // 이전 실행에 고른 단계가 모두 있는 세트는 다시 올리지 않아 모델을 다시 부르지 않음
+      const done = completedSets(previous.cases, LEVELS);
+      const skipped = picked.filter((label) => done.has(label.setId)).map((label) => label.setId);
+      picked = picked.filter((label) => !done.has(label.setId));
+      resumeNote = `이어 실행: ${previous.meta.generatedAt} 실행(커밋 ${previous.meta.gitCommit ?? '알 수 없음'})의 claim ${previous.cases.length}건을 재사용하고 세트 ${skipped.length}개(${skipped.join(', ')})는 다시 호출하지 않음`;
+      console.log(resumeNote);
+      if (picked.length === 0) throw new Error('이어 실행할 세트가 없음');
+    }
     let { labels, auxiliary } = withAuxiliary(picked, inSplit);
     if (labels.length === 0) throw new Error(`${SPLIT} 분할에 렌더된 세트가 없음`);
     const splitTotal = splitManifest.sets.filter((set) => set.split === SPLIT).length;
@@ -462,15 +496,21 @@ async function main(): Promise<void> {
       const provider = createClaudeProvider(env, store);
       stepModel = { model: provider.model, promptVersion: provider.promptVersions.extract };
       model = { id: provider.model, promptVersions: provider.promptVersions };
+      if (previous !== null) {
+        const problems = resumeMismatches(previous.meta, { mode: MODE, dataset: { ...previous.meta.dataset, version: splitManifest.version, split: SPLIT }, model });
+        if (problems.length > 0) throw new Error(`이전 실행과 조건이 달라 이어 실행할 수 없음: ${problems.join(', ')}`);
+      }
+      // 표본 사용 세트 수에 이어 실행으로 재사용한 세트를 더함
+      const previousSets = previous === null ? 0 : new Set(previous.cases.map((c) => c.setId)).size;
       let estimate = await estimateRunCost(provider, store, env, allSets);
       console.log(`모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}`);
       printEstimate(estimate, env);
       if (estimate.estimateTotal > estimate.limit && FIT_BUDGET) {
-        // 우선순위 앞에서부터 세트별 예상 최대 비용(전 단계, 필요한 보조 세트 포함)을 더해 한도 안의 가장 긴 앞부분만 남김
+        // 우선순위 앞에서부터 세트별 기준 추정(전 단계, 필요한 보조 세트 포함)을 더해 한도 안의 가장 긴 앞부분만 남김
         const costOf = new Map<string, number>();
         for (const row of estimate.rows) {
           const setId = row.doc.slice(0, 'set-0000'.length);
-          costOf.set(setId, (costOf.get(setId) ?? 0) + row.maxCost);
+          costOf.set(setId, (costOf.get(setId) ?? 0) + row.cost);
         }
         const kept: ClaimSetLabel[] = [];
         const counted = new Set<string>();
@@ -490,7 +530,7 @@ async function main(): Promise<void> {
           for (const label of targets) counts[label.scenario] = (counts[label.scenario] ?? 0) + 1;
           return Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ');
         };
-        const message = `한도 맞춤: 예상 최대 ${usd(estimate.estimateTotal)} > 허용 한도 ${usd(estimate.limit)}, 대상 ${picked.length}세트 중 우선순위 앞 ${kept.length}세트(${scenarios(kept)})만 실행하고 ${excluded.length}세트 제외`;
+        const message = `한도 맞춤: 기준 추정 ${usd(estimate.estimateTotal)} > 허용 한도 ${usd(estimate.limit)}, 대상 ${picked.length}세트 중 우선순위 앞 ${kept.length}세트(${scenarios(kept)})만 실행하고 ${excluded.length}세트 제외`;
         console.log(`\n${message}\n제외: ${excluded.join(', ')}`);
         fitNotes.push(message);
         ({ labels, auxiliary } = withAuxiliary(kept, inSplit));
@@ -498,15 +538,14 @@ async function main(): Promise<void> {
         allSets = [...setsByLevel.values()].flat();
         estimate = await estimateRunCost(provider, store, env, allSets);
         printEstimate(estimate, env);
-        if (sample !== null) sampleMeta = { name: sample.name, total: sample.sets.length, used: kept.length, excluded };
+        if (sample !== null) sampleMeta = { name: sample.name, total: sample.sets.length, used: kept.length + previousSets, excluded };
       } else if (sample !== null) {
-        sampleMeta = { name: sample.name, total: sample.sets.length, used: picked.length, excluded: [] };
+        sampleMeta = { name: sample.name, total: sample.sets.length, used: picked.length + previousSets, excluded: [] };
       }
       estimateMaxUsd = estimate.estimateTotal;
+      // 추정은 참고용 경고, 실제 차단은 자식 워커 월 상한(누적 실비 기준)과 한도 중단이 맡음 (SPEC 6.6, 7.4)
       if (estimate.estimateTotal > estimate.limit) {
-        console.log(`예상 최대 비용 ${usd(estimate.estimateTotal)}이 허용 한도 ${usd(estimate.limit)}를 넘어 실행하지 않습니다. --levels, --sets, --per-scenario, --limit으로 대상을 줄이거나 상한을 조정하세요.`);
-        process.exitCode = 1;
-        return;
+        console.log(`경고: 기준 추정 ${usd(estimate.estimateTotal)}이 허용 한도 ${usd(estimate.limit)}를 넘습니다. 누적 실비가 한도에 닿으면 그 단계에서 멈추고 끝난 claim만 집계합니다.`);
       }
       if (values['dry-run']) {
         console.log('--dry-run: 예상 비용만 확인하고 실행하지 않습니다.');
@@ -524,24 +563,32 @@ async function main(): Promise<void> {
     for (const run of runs) {
       console.log(`\n=== ${run.name} ===`);
       const runStarted = new Date();
-      const cases: EvalCase[] = [];
+      const runCases: EvalCase[] = [];
       let aborted: { level: number; reason: string } | null = null;
       for (const level of LEVELS) {
         const result = await runLevel(ctx, run, setsByLevel.get(level) ?? [], stepModel, auxiliary);
-        cases.push(...result.cases);
+        runCases.push(...result.cases);
         if (result.aborted !== null) {
           aborted = { level, reason: result.aborted };
           break;
         }
       }
       const calls = await ctx.prisma.llmCall.findMany({ where: { createdAt: { gte: runStarted } }, select: { costUsd: true, latencyMs: true } });
-      const actualUsd = roundUsd(calls.reduce((sum, call) => sum + Number(call.costUsd.toString()), 0));
+      const runUsd = roundUsd(calls.reduce((sum, call) => sum + Number(call.costUsd.toString()), 0));
+      console.log(`  이번 실행 실비 ${usd(runUsd)}, 호출 ${calls.length}건`);
+      // 이어 실행이면 이전 claim과 합치고 비용과 호출 수도 더함
+      const cases = previous === null ? runCases : mergeCases(previous.cases, runCases);
+      const actualUsd = roundUsd(runUsd + (previous?.meta.cost.actualUsd ?? 0));
+      const llmCalls = calls.length + (previous?.meta.cost.llmCalls ?? 0);
       const notes = MODE === 'mock'
         ? ['모의 제공자는 열화 단계와 무관하게 정답을 돌려주므로 단계별 차이는 파일 해시에 따른 주입 결정에서만 생깁니다.']
         : ['실모델 실행이며 오류 주입은 없습니다.', ...fitNotes];
+      if (resumeNote !== null) {
+        notes.push(`${resumeNote}. 비용과 호출 수는 두 실행의 합(이전 ${usd(previous?.meta.cost.actualUsd ?? 0)}, 이번 ${usd(runUsd)})이고, 예상은 이번 실행분의 기준 추정입니다. 지연은 합친 claim 원자료의 호출 기록으로 계산합니다.`);
+      }
       if (aborted !== null) {
         const skipped = LEVELS.filter((level) => level > aborted.level).map((level) => `L${level}`);
-        notes.push(`비용 한도로 L${aborted.level}에서 중단, 분기까지 끝난 claim ${cases.length}건만 집계${skipped.length > 0 ? `, ${skipped.join(', ')} 미실행` : ''}: ${aborted.reason}`);
+        notes.push(`비용 한도로 L${aborted.level}에서 중단, 분기까지 끝난 claim ${runCases.length}건만 집계${skipped.length > 0 ? `, ${skipped.join(', ')} 미실행` : ''}: ${aborted.reason}`);
       }
       if (run.injection !== null && run.injection !== NO_INJECTION) {
         notes.push('주입 비율은 문서마다 종류별 독립 확률이며, 형식 위반은 한 회차의 두 시도가 모두 실패한 경우만 주입으로 셉니다.');
@@ -562,7 +609,7 @@ async function main(): Promise<void> {
           seed: manifest.config.seed,
           referenceDate: manifest.config.referenceDate,
           scenarioCounts: manifest.scenarioCounts,
-          evaluatedSets: labels.length - auxiliary.size,
+          evaluatedSets: new Set(cases.map((c) => c.setId)).size,
           claims: cases.length,
           documents: cases.reduce((sum, c) => sum + c.documents.length, 0),
           levels: LEVELS,
@@ -571,11 +618,11 @@ async function main(): Promise<void> {
         model,
         rules: { claimDeadlineYears: env.RULE_CLAIM_DEADLINE_YEARS, autoApproveLimit: env.RULE_AUTO_APPROVE_LIMIT_KRW },
         confidenceThreshold: await confidenceThreshold(ctx, env),
-        cost: { estimateMaxUsd, actualUsd, llmCalls: calls.length },
+        cost: { estimateMaxUsd, actualUsd, llmCalls },
         notes,
       };
       if (MODE === 'real') {
-        const latencies = calls.map((call) => call.latencyMs).sort((a, b) => a - b);
+        const latencies = (previous === null ? calls.map((call) => call.latencyMs) : cases.flatMap((c) => c.documents.flatMap((d) => (d.calls ?? []).map((call) => call.latencyMs)))).sort((a, b) => a - b);
         const durations = cases.flatMap((c) => (c.durationMs === undefined ? [] : [c.durationMs]));
         const documents = cases.reduce((sum, c) => sum + c.documents.length, 0);
         meta.latency = {

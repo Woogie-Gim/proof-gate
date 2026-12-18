@@ -88,6 +88,29 @@ export interface InjectionAnalog {
   mockAssumption: number;
 }
 
+// 두 회차가 모두 값을 냈지만 서로 다른 필드, 대형 모델 재판정(SPEC 7.5)의 입력
+export interface MismatchField {
+  setId: string;
+  level: number;
+  docId: string;
+  documentType: DocumentType;
+  field: string;
+  expected: unknown;
+  run1: unknown;
+  run2: unknown;
+  run1Correct: boolean;
+  run2Correct: boolean;
+}
+
+export interface MismatchFieldStat {
+  documentType: DocumentType;
+  field: string;
+  comparable: number;
+  mismatched: Ratio;
+  // 불일치 중 두 회차 어느 쪽도 정답이 아닌 수
+  neitherCorrect: number;
+}
+
 export interface RealAnalysis {
   documents: number;
   fieldAccuracy: FieldAccuracyRow[];
@@ -97,6 +120,9 @@ export interface RealAnalysis {
   formatRetry: Ratio;
   patterns: PatternStat[];
   injectionAnalogs: InjectionAnalog[];
+  injectionAnalogsByLevel: Record<string, InjectionAnalog[]>;
+  mismatchByField: MismatchFieldStat[];
+  mismatches: MismatchField[];
 }
 
 interface FieldObservation {
@@ -112,6 +138,7 @@ interface FieldObservation {
   classified: boolean;
   // 두 회차 값이 모두 있을 때 일치 여부
   agreed: boolean | null;
+  run1?: unknown;
   otherRun?: unknown;
   schemaFailedRun: boolean;
 }
@@ -146,7 +173,7 @@ function observe(evalCase: EvalCase): FieldObservation[] {
         isNull: match.isNull,
         classified: doc?.predictedType === type,
         agreed: comparable ? sameValue(v1, v2) : null,
-        ...(comparable ? { otherRun: v2 } : {}),
+        ...(comparable ? { run1: v1, otherRun: v2 } : {}),
         schemaFailedRun,
       });
     }
@@ -304,8 +331,39 @@ export function analyzeRealRun(cases: readonly EvalCase[], options: { mockRate: 
   });
   patterns.sort((a, b) => b.fields - a.fields);
 
-  const docs = cases.flatMap((c) => documentAnalogs(c, observations.filter((o) => o.setId === c.setId && o.level === c.level)));
+  const docsOf = (targets: readonly EvalCase[]) => targets.flatMap((c) => documentAnalogs(c, observations.filter((o) => o.setId === c.setId && o.level === c.level)));
+  const docs = docsOf(cases);
   const kinds: InjectionAnalog['kind'][] = ['valueChange', 'nullField', 'formatViolation', 'runMismatch', 'misclassify'];
+  const analogsOf = (targets: ReturnType<typeof docsOf>) =>
+    kinds.map((kind) => ({ kind, documents: ratioOf(targets, (d) => d[kind]), mockAssumption: mockAssumption(kind, options.mockRate) }));
+
+  const mismatches: MismatchField[] = observations
+    .filter((o) => o.agreed === false)
+    .map((o) => ({
+      setId: o.setId,
+      level: o.level,
+      docId: o.docId,
+      documentType: o.type,
+      field: o.field,
+      expected: o.expected,
+      run1: o.run1,
+      run2: o.otherRun,
+      run1Correct: sameValue(o.expected, o.run1),
+      run2Correct: sameValue(o.expected, o.otherRun),
+    }));
+  const mismatchByField: MismatchFieldStat[] = DOCUMENT_TYPES.flatMap((type) =>
+    fieldsOfType(type, observations).map((field) => {
+      const comparable = observations.filter((o) => o.type === type && o.field === field && o.agreed !== null);
+      const own = mismatches.filter((m) => m.documentType === type && m.field === field);
+      return {
+        documentType: type,
+        field,
+        comparable: comparable.length,
+        mismatched: ratio(own.length, comparable.length),
+        neitherCorrect: own.filter((m) => !m.run1Correct && !m.run2Correct).length,
+      };
+    }),
+  );
 
   return {
     documents: docs.length,
@@ -318,7 +376,10 @@ export function analyzeRealRun(cases: readonly EvalCase[], options: { mockRate: 
     documentsFullyAgreed: ratioOf(docs, (d) => d.fullyAgreed),
     formatRetry: ratioOf(docs, (d) => d.formatRetry),
     patterns,
-    injectionAnalogs: kinds.map((kind) => ({ kind, documents: ratioOf(docs, (d) => d[kind]), mockAssumption: mockAssumption(kind, options.mockRate) })),
+    injectionAnalogs: analogsOf(docs),
+    injectionAnalogsByLevel: Object.fromEntries(levels.map((level) => [`L${level}`, analogsOf(docsOf(cases.filter((c) => c.level === level)))])),
+    mismatchByField,
+    mismatches,
   };
 }
 
@@ -377,9 +438,20 @@ export function renderAnalysisMarkdown(analysis: RealAnalysis): string {
         ),
     '### 모의 주입 종류와 실측 비교 (문서당)',
     markdownTable(
-      ['종류', '실측 문서 비율', '모의 가정'],
-      analysis.injectionAnalogs.map((a) => [ANALOG_LABELS[a.kind], a.documents.display, pct(a.mockAssumption)]),
+      ['종류', '실측 문서 비율', ...levels.map((l) => `${l}`), '모의 가정'],
+      analysis.injectionAnalogs.map((a) => [
+        ANALOG_LABELS[a.kind],
+        a.documents.display,
+        ...levels.map((l) => analysis.injectionAnalogsByLevel[l]?.find((b) => b.kind === a.kind)?.documents.display ?? '-'),
+        pct(a.mockAssumption),
+      ]),
     ),
+    '### 필드별 회차 불일치',
+    markdownTable(
+      ['유형', '필드', '비교 가능', '불일치', '두 회차 모두 오답'],
+      analysis.mismatchByField.filter((s) => s.mismatched.numerator > 0).map((s) => [s.documentType, s.field, String(s.comparable), s.mismatched.display, String(s.neitherCorrect)]),
+    ),
+    `불일치 필드 ${analysis.mismatches.length}건: 1회차 정답 ${analysis.mismatches.filter((m) => m.run1Correct).length}, 2회차 정답 ${analysis.mismatches.filter((m) => m.run2Correct).length}, 둘 다 오답 ${analysis.mismatches.filter((m) => !m.run1Correct && !m.run2Correct).length}. 목록은 .analysis.json의 mismatches에 있습니다.`,
   ];
   return `${sections.join('\n\n')}\n`;
 }
