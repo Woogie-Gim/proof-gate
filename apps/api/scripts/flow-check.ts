@@ -114,7 +114,8 @@ function labelExpectation(label: ClaimSetLabel): string {
 // 회차 비교, null, 스키마 위반으로 반드시 드러나는 주입 종류, 두 회차 같은 값 변경은 제외
 const DETECTABLE: ReadonlySet<ErrorKind> = new Set(['nullField', 'runMismatch', 'formatViolation', 'misclassify']);
 
-async function runScenario(name: string, injection: InjectionConfig, sets: SetInput[]): Promise<SetOutcome[]> {
+// judge가 false면 회차 불일치가 항상 LOW_CONFIDENCE로 드러나는 기존 검출 보장 확인, true면 판정 경로 확인 (SPEC 7.5)
+async function runScenario(name: string, injection: InjectionConfig, sets: SetInput[], judge = false): Promise<SetOutcome[]> {
   console.log(`\n=== 시나리오: ${name} ===`);
   await resetPipeline(ctx);
   const env: NodeJS.ProcessEnv = {
@@ -128,6 +129,8 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
     MOCK_ERROR_RATE_FORMAT: String(injection.rates.formatViolation),
     MOCK_ERROR_RATE_RUN_MISMATCH: String(injection.rates.runMismatch),
     MOCK_ERROR_RATE_MISCLASSIFY: String(injection.rates.misclassify),
+    MOCK_INJECTION_PROFILE: '',
+    JUDGE_ENABLED: String(judge),
   };
   const api = startProcess('main.js', env);
   const worker = startProcess('worker.js', env);
@@ -156,7 +159,7 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
       outcomes.map((outcome) => {
         const kindsByDoc = outcome.documents.map((doc) => ({ doc, kinds: planInjections(injection, doc.fileHash) }));
         const injected = kindsByDoc.flatMap(({ doc, kinds }) => kinds.map((kind) => `${doc.docId.replace(/^set-\d{4}-/, '')}:${kind}`));
-        const detectable = kindsByDoc.some(({ kinds }) => kinds.some((kind) => DETECTABLE.has(kind)));
+        const detectable = kindsByDoc.some(({ kinds }) => kinds.some((kind) => DETECTABLE.has(kind) && (!judge || kind !== 'runMismatch')));
         const expected = detectable ? 'NEEDS_REVIEW' : labelExpectation(outcome.input.label);
         // 값 변경은 규칙에 걸리는 필드일 때만 드러나므로 기대와 다르면 판단 보류로 표시
         const onlyValueChange = injected.length > 0 && !detectable;
@@ -183,6 +186,8 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
       });
       check(reasonMismatch.length === 0, `주입 없음: 위반 세트마다 기대 규칙 ID가 사유에 포함 (누락 ${reasonMismatch.length})`);
       await duplicateChecks(outcomes[0]);
+    } else if (judge) {
+      await judgeChecks(injection, outcomes);
     } else {
       reportInjection(injection, outcomes);
     }
@@ -191,6 +196,21 @@ async function runScenario(name: string, injection: InjectionConfig, sets: SetIn
     api.kill();
     worker.kill();
   }
+}
+
+// 판정 켬: 회차 불일치만 주입된 문서는 JUDGE 단계를 거치고, null, 형식 위반, 오분류 문서는 그대로 검수
+async function judgeChecks(injection: InjectionConfig, outcomes: SetOutcome[]): Promise<void> {
+  const docs = outcomes.flatMap((outcome) => outcome.documents);
+  const rows = await ctx.prisma.pipelineStep.findMany({ where: { step: 'JUDGE', status: 'SUCCEEDED' }, select: { documentId: true } });
+  const judged = new Set(rows.map((row) => row.documentId));
+  const onlyMismatch = docs.filter((doc) => planInjections(injection, doc.fileHash).join() === 'runMismatch');
+  const missing = onlyMismatch.filter((doc) => !judged.has(doc.documentId));
+  check(onlyMismatch.length > 0 && missing.length === 0, `판정 켬: 회차 불일치만 주입된 문서는 모두 JUDGE 단계 실행 (누락 ${missing.length}/${onlyMismatch.length})`);
+  const strict = docs.filter((doc) => planInjections(injection, doc.fileHash).some((kind) => kind !== 'runMismatch' && DETECTABLE.has(kind)));
+  const leaked = strict.filter((doc) => doc.status !== 'NEEDS_REVIEW');
+  check(leaked.length === 0, `판정 켬: null, 형식 위반, 오분류 주입 문서는 그대로 NEEDS_REVIEW (누락 ${leaked.length}/${strict.length})`);
+  const approved = onlyMismatch.filter((doc) => doc.status === 'AUTO_APPROVED').length;
+  console.log(`참고  회차 불일치만 주입된 문서 ${onlyMismatch.length}건 중 판정 후 자동 승인 ${approved}건, JUDGE 단계 ${rows.length}건 (모의 판정 오답 비율은 가정값)`);
 }
 
 function reportInjection(injection: InjectionConfig, outcomes: SetOutcome[]): void {
@@ -291,6 +311,7 @@ async function main(): Promise<void> {
   const rate = Number(values.rate);
   await runScenario('주입 없음', NO_INJECTION, sets);
   await runScenario('주입 있음', { seed: Number(values.seed), rates: uniformRates(rate) }, sets);
+  await runScenario('주입 있음, 판정 켬', { seed: Number(values.seed), rates: uniformRates(rate) }, sets, true);
 
   console.log(failures.length === 0 ? '\n결과: 전 항목 통과' : `\n결과: 실패 ${failures.length}건\n- ${failures.join('\n- ')}`);
   if (failures.length > 0) process.exitCode = 1;

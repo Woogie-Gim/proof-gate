@@ -107,6 +107,8 @@ async function main(): Promise<void> {
       ...process.env,
       PORT: values.port,
       MOCK_LLM: 'false',
+      // 실행 전 추정에 대형 모델 판정 비용이 없으므로 판정은 끔, 판정 실모델 검증은 judge:real
+      JUDGE_ENABLED: 'false',
       LLM_MONTHLY_BUDGET_USD: String(roundUsd(monthSpent + limit)),
     };
     const api = startProcess('main.js', childEnv);

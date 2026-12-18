@@ -8,9 +8,10 @@ import { prepareImage } from './image-input';
 import { ModelOutputFailure } from './llm-call';
 import type { LlmCallStore, LlmStep } from './llm-call-ledger';
 import type { LlmConfig, LlmRequestConfig, ModelTier } from './llm-config';
-import type { CallContext, CallTarget, LlmInput, LlmProvider } from './llm.types';
+import type { CallContext, CallTarget, JudgeContext, LlmInput, LlmProvider } from './llm.types';
 import { CLASSIFY_PROMPT_V1 } from './prompts/classify.v1';
 import { EXTRACT_PROMPT_V1, retryFeedback } from './prompts/extract.v1';
+import { JUDGE_PROMPT_V1, judgeOutputSchema } from './prompts/judge.v1';
 
 // SDK client.messages 중 이 제공자가 쓰는 부분, 테스트는 가짜 구현으로 대체
 export interface MessagesClient {
@@ -97,12 +98,14 @@ function defaultSleep(ms: number): Promise<void> {
 // 시도마다 llm_calls에 기록하고, 호출 전에 비용 상한을 확인하며, 출력은 호출자가 Zod로 다시 검증
 export class ClaudeLlmProvider implements LlmProvider {
   readonly model: string;
-  readonly promptVersions = { classify: CLASSIFY_PROMPT_V1.version, extract: EXTRACT_PROMPT_V1.version };
+  readonly promptVersions = { classify: CLASSIFY_PROMPT_V1.version, extract: EXTRACT_PROMPT_V1.version, judge: JUDGE_PROMPT_V1.version };
+  readonly judgeModel: string;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => Date;
 
   constructor(private readonly options: ClaudeProviderOptions) {
     this.model = options.config.models.small.id;
+    this.judgeModel = options.config.models.large.id;
     this.sleep = options.sleep ?? defaultSleep;
     this.now = options.now ?? (() => new Date());
   }
@@ -120,6 +123,30 @@ export class ClaudeLlmProvider implements LlmProvider {
   // 회차 번호는 요청에 쓰지 않음, 같은 입력을 독립 호출해 회차 간 일치로 신뢰도 산출
   extract(input: LlmInput, type: DocumentType, _runNo: number, context: CallContext & CallTarget): Promise<unknown> {
     return this.callStructured(this.smallRequest('EXTRACT', input, context, type));
+  }
+
+  // 대형 모델로 필드 하나 재판독, 두 회차 값(context.candidates)은 요청에 넣지 않음 (SPEC 7.5)
+  judgeField(input: LlmInput, type: DocumentType, field: string, context: JudgeContext): Promise<unknown> {
+    return this.callStructured(this.judgeRequest(input, type, field, { attempt: context.attempt, documentId: context.documentId, ...(context.feedback === undefined ? {} : { feedback: context.feedback }) }));
+  }
+
+  // 판정 시도 1회의 추정 비용, 실모델 검증 스크립트의 실행 전 표시용
+  async estimateJudgeCostUsd(input: LlmInput, type: DocumentType, field: string): Promise<CallCostEstimate> {
+    return (await this.prepare(this.judgeRequest(input, type, field, { attempt: 1, documentId: null }))).costs;
+  }
+
+  private judgeRequest(input: LlmInput, type: DocumentType, field: string, context: CallContext & CallTarget): StructuredRequest {
+    return {
+      tier: 'large',
+      step: 'JUDGE',
+      promptVersion: JUDGE_PROMPT_V1.version,
+      system: JUDGE_PROMPT_V1.system,
+      instruction: JUDGE_PROMPT_V1.instruction(type, field),
+      request: this.options.config.requests.judge,
+      schema: judgeOutputSchema(type, field),
+      input,
+      context,
+    };
   }
 
   // 호출하지 않고 시도 1회의 추정 비용만 계산, 기준은 보정 출력 토큰, 최악은 max_tokens 전부 (SPEC 7.4)

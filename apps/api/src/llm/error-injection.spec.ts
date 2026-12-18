@@ -14,6 +14,7 @@ import {
   confuseVowel,
   describeRates,
   injectionProfile,
+  judgeWithInjection,
   perturb,
   rateFor,
   uniformRates,
@@ -229,5 +230,20 @@ describe('주입 프로필', () => {
     const config = injectionProfile('realistic', 42);
     const hits = docs.filter(({ fileHash }) => planInjections(config, fileHash, 3).includes('runMismatch')).length;
     expect(Math.abs(hits / DOC_COUNT - 0.138)).toBeLessThan(0.03);
+  });
+});
+
+describe('모의 판정 오답 비율', () => {
+  it('관측 오답 비율이 설정값 ±3%p 이내이고 오답은 정답이 아닌 후보', () => {
+    const config = { ...injectionProfile('realistic', 42), judgeErrorRate: 0.1 };
+    let wrong = 0;
+    for (const { fileHash, truth } of docs) {
+      const field = Object.keys(truth).find((key) => key !== 'type') ?? '';
+      const truthValue = (truth as Record<string, unknown>)[field];
+      const decoy = typeof truthValue === 'number' ? truthValue + 1 : `${String(truthValue)}X`;
+      const output = judgeWithInjection(config, fileHash, truth, field, [truthValue, decoy], 1) as { value?: unknown };
+      if (output.value === decoy) wrong++;
+    }
+    expect(Math.abs(wrong / DOC_COUNT - 0.1)).toBeLessThan(0.03);
   });
 });

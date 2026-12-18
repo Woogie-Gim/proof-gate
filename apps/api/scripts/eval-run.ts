@@ -87,6 +87,7 @@ import {
 // 예: pnpm --filter api eval:run -- --docs
 //     pnpm --filter api eval:run -- --stress --docs
 //     pnpm --filter api eval:run -- --injection uniform --skip-none   (이전 균등 0.03 비교, SPEC 7.3)
+//     pnpm --filter api eval:run -- --skip-none --judge on --docs   (판정 신호 모의 비교, SPEC 7.5)
 //     pnpm --filter api eval:run -- --split holdout --docs   (최종 리포트 전용, SPEC 6.8)
 //     pnpm --filter api eval:run -- --mode real --levels 1 --per-scenario 1 --limit 2 --dry-run
 //     pnpm --filter api eval:run -- --mode real --levels 1,2,3 --sample <표본 매니페스트> --fit-budget --dry-run   (SPEC 6.6 실모델 표본)
@@ -106,6 +107,9 @@ const { values } = parseArgs({
     rate: { type: 'string', default: String(INJECTION_RATE.uniform) },
     stress: { type: 'boolean', default: false },
     'skip-none': { type: 'boolean', default: false },
+    // 회차 불일치 필드 판정 신호 (SPEC 7.5), 모의 전용이고 기본은 끔
+    judge: { type: 'string', default: 'off' },
+    'judge-error-rate': { type: 'string', default: '0.1' },
     seed: { type: 'string', default: '42' },
     port: { type: 'string', default: '3103' },
     timeout: { type: 'string', default: '600' },
@@ -128,6 +132,12 @@ const LIMIT = values.limit === undefined ? (SMALL_REAL_DEFAULT ? 2 : undefined) 
 const FIT_BUDGET = values['fit-budget'];
 if (FIT_BUDGET && MODE !== 'real') throw new Error('--fit-budget은 실모델 모드 전용');
 if (values.resume !== undefined && MODE !== 'real') throw new Error('--resume은 실모델 모드 전용');
+const JUDGE = z.enum(['on', 'off']).parse(values.judge) === 'on';
+// 실모델 판정은 대형 모델 비용이 실행 전 추정에 없으므로 judge:real로 따로 검증 (SPEC 6.6)
+if (JUDGE && MODE === 'real') throw new Error('--judge on은 모의 모드 전용, 실모델 판정 검증은 judge:real 사용');
+const JUDGE_ERROR_RATE = z.coerce.number().min(0).max(1).parse(values['judge-error-rate']);
+// 판정을 켠 실행은 리포트 파일 이름에 -judge를 붙여 끈 실행과 구분
+const JUDGE_SUFFIX = JUDGE ? '-judge' : '';
 const PORT = Number(values.port);
 const TIMEOUT_MS = Number(values.timeout) * 1000;
 const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
@@ -283,7 +293,7 @@ async function documentDetail(ctx: FlowContext, documentId: string, extract: Awa
 
 // 한 단계 실행: 초기화, 기동, R-03 외 세트와 R-03 세트 순서로 업로드, 분기 대기, 결과 수집
 // 실모델은 비용 한도 차단을 감지하면 대기를 멈추고 분기까지 끝난 claim만 모음
-async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepModel: StepModel, auxiliary: Set<string>): Promise<LevelResult> {
+async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepModel: StepModel, judgeModel: StepModel | undefined, auxiliary: Set<string>): Promise<LevelResult> {
   await resetPipeline(ctx);
   const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(PORT), ...run.childEnv };
   const api = startProcess('main.js', env);
@@ -322,7 +332,7 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
       const documents: EvalDocument[] = [];
       for (const doc of outcome.documents) {
         const predictedType = documentTypeSchema.safeParse(doc.type).data ?? null;
-        const extract = predictedType === null ? null : await adoptedExtract(ctx, doc.fileHash, stepModel);
+        const extract = predictedType === null ? null : await adoptedExtract(ctx, doc.fileHash, stepModel, judgeModel);
         documents.push({
           docId: doc.docId,
           predictedType,
@@ -367,7 +377,7 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   const markdown = analysis === null ? renderMarkdown(report) : `${renderMarkdown(report)}\n${renderAnalysisMarkdown(analysis)}`;
   const dir = join(EVAL_OUT, 'eval');
   await mkdir(dir, { recursive: true });
-  const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${SPLIT}-${run.key}`);
+  const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${SPLIT}-${run.key}${JUDGE_SUFFIX}`);
   const written = [`${base}.json`, `${base}.md`, `${base}.cases.json`];
   await writeFile(`${base}.json`, `${JSON.stringify(report, null, 2)}\n`);
   await writeFile(`${base}.md`, markdown);
@@ -381,7 +391,7 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   if (values.docs) {
     const docsDir = join(REPO_ROOT, DOCS_EVAL_DIR);
     await mkdir(docsDir, { recursive: true });
-    const docsPath = join(docsDir, `${SPLIT === 'holdout' ? 'holdout-' : ''}${MODE}-${run.key}.md`);
+    const docsPath = join(docsDir, `${SPLIT === 'holdout' ? 'holdout-' : ''}${MODE}-${run.key}${JUDGE_SUFFIX}.md`);
     await writeFile(docsPath, markdown);
     written.push(docsPath);
     console.log(`  커밋용 요약: ${docsPath}`);
@@ -473,6 +483,7 @@ async function main(): Promise<void> {
 
     let runs: EvalRun[];
     let stepModel: StepModel;
+    let judgeModel: StepModel | undefined;
     let model: ReportMeta['model'];
     let estimateMaxUsd: number | null = null;
     if (MODE === 'mock') {
@@ -484,6 +495,7 @@ async function main(): Promise<void> {
       await writeFile(FIXTURES_PATH, `${JSON.stringify(index)}\n`);
       const mock = new MockLlmProvider({}, NO_INJECTION);
       stepModel = { model: mock.model, promptVersion: mock.promptVersions.extract };
+      if (JUDGE) judgeModel = { model: mock.judgeModel, promptVersion: mock.promptVersions.judge };
       model = { id: mock.model, promptVersions: mock.promptVersions };
       const seed = Number(values.seed);
       const profile = z.enum(INJECTION_PROFILES).parse(values.injection);
@@ -500,6 +512,8 @@ async function main(): Promise<void> {
             MOCK_LLM: 'true',
             MOCK_FIXTURES_PATH: FIXTURES_PATH,
             MOCK_ERROR_SEED: String(cfg.seed),
+            JUDGE_ENABLED: String(JUDGE),
+            MOCK_JUDGE_ERROR_RATE: String(JUDGE_ERROR_RATE),
             MOCK_INJECTION_PROFILE: runProfile === null || runProfile === 'uniform' ? '' : runProfile,
             MOCK_ERROR_RATE_VALUE_CHANGE: String(cfg.rates.valueChange),
             MOCK_ERROR_RATE_NULL_FIELD: String(cfg.rates.nullField),
@@ -578,7 +592,7 @@ async function main(): Promise<void> {
         name: '실모델',
         profile: null,
         injection: null,
-        childEnv: { MOCK_LLM: 'false', LLM_MONTHLY_BUDGET_USD: String(roundUsd(estimate.monthSpent + estimate.limit)) },
+        childEnv: { MOCK_LLM: 'false', JUDGE_ENABLED: 'false', LLM_MONTHLY_BUDGET_USD: String(roundUsd(estimate.monthSpent + estimate.limit)) },
       }];
     }
 
@@ -588,7 +602,7 @@ async function main(): Promise<void> {
       const runCases: EvalCase[] = [];
       let aborted: { level: number; reason: string } | null = null;
       for (const level of LEVELS) {
-        const result = await runLevel(ctx, run, setsByLevel.get(level) ?? [], stepModel, auxiliary);
+        const result = await runLevel(ctx, run, setsByLevel.get(level) ?? [], stepModel, judgeModel, auxiliary);
         runCases.push(...result.cases);
         if (result.aborted !== null) {
           aborted = { level, reason: result.aborted };
@@ -611,6 +625,9 @@ async function main(): Promise<void> {
       if (aborted !== null) {
         const skipped = LEVELS.filter((level) => level > aborted.level).map((level) => `L${level}`);
         notes.push(`비용 한도로 L${aborted.level}에서 중단, 분기까지 끝난 claim ${runCases.length}건만 집계${skipped.length > 0 ? `, ${skipped.join(', ')} 미실행` : ''}: ${aborted.reason}`);
+      }
+      if (JUDGE) {
+        notes.push(`회차 불일치 필드 판정 신호 켬 (SPEC 7.5). 모의 판정 오답 비율 ${JUDGE_ERROR_RATE}은 가정값이며 신호 효과의 근거가 아닙니다 (SPEC 7.3).`);
       }
       if (run.injection !== null && run.injection !== NO_INJECTION) {
         notes.push('주입 비율은 문서마다 종류별 독립 확률이며, 형식 위반은 한 회차의 두 시도가 모두 실패한 경우만 주입으로 셉니다.');

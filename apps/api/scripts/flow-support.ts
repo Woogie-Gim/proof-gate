@@ -12,7 +12,8 @@ import type { createClaudeProvider } from '../src/llm/claude-provider.factory';
 import { roundUsd } from '../src/llm/cost';
 import type { LlmCallStore } from '../src/llm/llm-call-ledger';
 import { contentKey, type StepModel } from '../src/pipeline/content-key';
-import { extractResultSchema } from '../src/pipeline/pipeline.service';
+import { resolveExtraction } from '../src/confidence/judge-signal';
+import { extractResultSchema, judgeResultSchema } from '../src/pipeline/pipeline.service';
 import { PIPELINE_QUEUE } from '../src/queue/queue.constants';
 import { sha256Hex } from '../src/storage/storage-key';
 
@@ -208,14 +209,25 @@ export function reasonsOf(outcome: SetOutcome): string {
   return [...new Set(outcome.documents.flatMap((doc) => doc.reasons))].join(',') || '-';
 }
 
-export type AdoptedExtract = z.infer<typeof extractResultSchema>;
+export type AdoptedExtract = z.infer<typeof extractResultSchema> & { judgments: z.infer<typeof judgeResultSchema>['judgments'] };
 
 // 파이프라인과 같은 내용 키로 EXTRACT 결과 조회, 재사용된 문서도 같은 행을 읽음 (분류 실패면 null)
-export async function adoptedExtract(ctx: FlowContext, fileHash: string, model: StepModel): Promise<AdoptedExtract | null> {
+// judgeModel을 주면 JUDGE 행이 있을 때 판정이 고른 회차 값을 채택 값에 반영 (SPEC 7.5)
+export async function adoptedExtract(ctx: FlowContext, fileHash: string, model: StepModel, judgeModel?: StepModel): Promise<AdoptedExtract | null> {
   const key = contentKey('EXTRACT', fileHash, model);
   if (key === null) return null;
   const row = await ctx.prisma.pipelineStep.findUnique({ where: { contentHash_step: { contentHash: key, step: 'EXTRACT' } } });
-  return row?.status === 'SUCCEEDED' ? extractResultSchema.parse(row.result) : null;
+  if (row?.status !== 'SUCCEEDED') return null;
+  const extract = extractResultSchema.parse(row.result);
+  if (judgeModel === undefined) return { ...extract, judgments: [] };
+  const judgeKey = contentKey('JUDGE', fileHash, { ...judgeModel, upstreamKey: key });
+  const judgeRow = judgeKey === null ? null : await ctx.prisma.pipelineStep.findUnique({ where: { contentHash_step: { contentHash: judgeKey, step: 'JUDGE' } } });
+  if (judgeRow?.status !== 'SUCCEEDED') return { ...extract, judgments: [] };
+  const { judgments } = judgeResultSchema.parse(judgeRow.result);
+  const [run1, run2] = extract.runs.map((run) => (run.ok ? run.fields : null));
+  // 채택 값은 채택 신뢰도와 무관하므로 신뢰도 값은 표시용
+  const resolved = resolveExtraction(extract.type, run1 ?? null, run2 ?? null, judgments, { enabled: true, adoptedConfidence: 1 });
+  return { ...extract, fields: resolved.fields, judgments };
 }
 
 // 문서 1건 호출 수: 기준은 분류 1회와 추출 2회차 각 1시도, 최악은 형식 재시도로 두 배 (API 오류 재시도는 응답이 없어 비용 0)

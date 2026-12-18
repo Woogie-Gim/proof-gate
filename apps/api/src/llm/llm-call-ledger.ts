@@ -1,6 +1,7 @@
 import type { PrismaClient } from '../generated/prisma/client';
 
-export type LlmStep = 'CLASSIFY' | 'EXTRACT';
+// llm_calls.step 값, JUDGE는 회차 불일치 필드 대형 모델 판정
+export type LlmStep = 'CLASSIFY' | 'EXTRACT' | 'JUDGE';
 
 // llm_calls 1행, 모델 API 호출 시도 1건
 export interface LlmCallRecord {

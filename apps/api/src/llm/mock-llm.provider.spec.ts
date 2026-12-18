@@ -37,3 +37,35 @@ describe('MockLlmProvider', () => {
     expect(provider.callCount).toBe(2);
   });
 });
+
+describe('MockLlmProvider 판정', () => {
+  const [hash = '', fixture] = Object.entries(fixtures).find(([, f]) => f.fields.type === 'RECEIPT') ?? [];
+  const truth = fixture?.fields.type === 'RECEIPT' ? fixture.fields.hospital : null;
+  const wrong = `${truth ?? ''}X`;
+  const context = (attempt = 1) => ({ attempt, documentId: null, candidates: [truth, wrong] });
+
+  it('오답 비율 0이면 정답, 유형이 다르면 null', async () => {
+    const provider = new MockLlmProvider(fixtures, { ...NO_INJECTION, judgeErrorRate: 0 });
+    await expect(provider.judgeField(input(hash), 'RECEIPT', 'hospital', context())).resolves.toEqual({ value: truth });
+    await expect(provider.judgeField(input(hash), 'BANK_COPY', 'accountHolder', context())).resolves.toEqual({ value: null });
+    expect(provider.judgeModel).toBe('mock-large');
+    expect(provider.promptVersions.judge).toBe('mock-v1');
+  });
+
+  it('오답이면 정답이 아닌 후보를 돌려주고, 후보가 모두 정답이면 정답을 변형한다', async () => {
+    const provider = new MockLlmProvider(fixtures, { ...NO_INJECTION, judgeErrorRate: 1 });
+    await expect(provider.judgeField(input(hash), 'RECEIPT', 'hospital', context())).resolves.toEqual({ value: wrong });
+    const changed = (await provider.judgeField(input(hash), 'RECEIPT', 'hospital', { attempt: 1, documentId: null, candidates: [truth, truth] })) as { value: unknown };
+    expect(changed.value).not.toBe(truth);
+    expect(typeof changed.value).toBe('string');
+  });
+
+  it('같은 시드면 같은 판정, 형식 위반은 시도마다 독립으로 주입', async () => {
+    const config = { ...NO_INJECTION, seed: 42, judgeErrorRate: 0.5 };
+    const first = await new MockLlmProvider(fixtures, config).judgeField(input(hash), 'RECEIPT', 'hospital', context());
+    const second = await new MockLlmProvider(fixtures, config).judgeField(input(hash), 'RECEIPT', 'hospital', context());
+    expect(first).toEqual(second);
+    const broken = new MockLlmProvider(fixtures, { ...NO_INJECTION, rates: { ...NO_INJECTION.rates, formatViolation: 1 } });
+    await expect(broken.judgeField(input(hash), 'RECEIPT', 'hospital', context())).resolves.not.toHaveProperty('value');
+  });
+});

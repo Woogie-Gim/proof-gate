@@ -36,3 +36,23 @@ describe('contentKey', () => {
     expect(() => contentKey('CLASSIFY', FILE_HASH)).toThrow('모델과 프롬프트 버전');
   });
 });
+
+describe('contentKey JUDGE', () => {
+  const EXTRACT_KEY = contentKey('EXTRACT', FILE_HASH, HAIKU) ?? '';
+  const OPUS = { model: 'claude-opus-5-5', promptVersion: 'judge-v1', upstreamKey: EXTRACT_KEY };
+
+  it('EXTRACT 키, 대형 모델, 판정 프롬프트 버전의 sha256이다', () => {
+    expect(contentKey('JUDGE', FILE_HASH, OPUS)).toBe(sha256Hex(Buffer.from(`${EXTRACT_KEY}:claude-opus-5-5:judge-v1`)));
+  });
+
+  it('추출 키나 판정 모델, 프롬프트 버전이 바뀌면 키가 바뀐다', () => {
+    const base = contentKey('JUDGE', FILE_HASH, OPUS);
+    expect(contentKey('JUDGE', FILE_HASH, { ...OPUS, upstreamKey: contentKey('EXTRACT', FILE_HASH, { ...HAIKU, promptVersion: 'extract-v2' }) ?? '' })).not.toBe(base);
+    expect(contentKey('JUDGE', FILE_HASH, { ...OPUS, model: 'claude-sonnet-5-5' })).not.toBe(base);
+    expect(contentKey('JUDGE', FILE_HASH, { ...OPUS, promptVersion: 'judge-v2' })).not.toBe(base);
+  });
+
+  it('EXTRACT 키가 없으면 오류', () => {
+    expect(() => contentKey('JUDGE', FILE_HASH, { model: 'claude-opus-5-5', promptVersion: 'judge-v1' })).toThrow('EXTRACT 키');
+  });
+});

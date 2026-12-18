@@ -44,7 +44,8 @@ export class StepRunnerService {
     const where: Prisma.PipelineStepWhereUniqueInput = contentHash !== null
       ? { contentHash_step: { contentHash, step } }
       : { documentId_step: { documentId: target.documentId, step } };
-    const auditBase = { documentId: target.documentId, inputHash: target.fileHash, ...model };
+    // 감사 로그 input_hash는 단계와 무관하게 file_hash, 모델 단계는 모델과 프롬프트 버전
+    const auditBase = { documentId: target.documentId, inputHash: target.fileHash, ...(model === undefined ? {} : { model: model.model, promptVersion: model.promptVersion }) };
 
     for (let round = 0; round < MAX_CLAIM_ROUNDS; round++) {
       const existing = await this.prisma.pipelineStep.findUnique({ where });

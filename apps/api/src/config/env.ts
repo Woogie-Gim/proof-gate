@@ -46,6 +46,11 @@ export const envSchema = z.object({
   MOCK_INJECTION_PROFILE: z.preprocess((value) => (value === '' ? undefined : value), z.enum(['realistic', 'uniform', 'stress']).optional()),
   // settings.confidence_threshold가 없을 때 쓰는 문서 신뢰도 임계값
   CONFIDENCE_THRESHOLD_DEFAULT: z.coerce.number().min(0).max(1).default(0.8),
+  // 회차 불일치 필드 대형 모델 판정 사용 여부와 채택 필드 신뢰도 (SPEC 7.5)
+  JUDGE_ENABLED: z.stringbool().default(true),
+  JUDGE_ADOPTED_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.9),
+  // 모의 대형 모델 판정 오답 비율, 가정값 (SPEC 7.3)
+  MOCK_JUDGE_ERROR_RATE: z.coerce.number().min(0).max(1).default(0.1),
   // R-04 청구 기한(년)과 R-05 자동 승인 한도(원), SPEC 4.1 가안
   RULE_CLAIM_DEADLINE_YEARS: z.coerce.number().int().positive().default(3),
   RULE_AUTO_APPROVE_LIMIT_KRW: z.coerce.number().int().positive().default(1_000_000),

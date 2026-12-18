@@ -9,13 +9,15 @@ import { LLM_PROVIDER, type LlmProvider } from './llm.types';
 import { loadMockFixtures } from './mock-fixtures';
 import { MockLlmProvider } from './mock-llm.provider';
 
-// env의 프로필 또는 시드와 종류별 비율로 오류 주입 설정 구성
+// env의 프로필 또는 시드와 종류별 비율, 모의 판정 오답 비율로 오류 주입 설정 구성
 export function injectionConfigFromEnv(config: ConfigService<Env, true>): InjectionConfig {
+  const judgeErrorRate = config.get('MOCK_JUDGE_ERROR_RATE', { infer: true });
   const profile = config.get('MOCK_INJECTION_PROFILE', { infer: true });
   if (profile !== undefined) {
-    return injectionProfile(profile, config.get('MOCK_ERROR_SEED', { infer: true }));
+    return { ...injectionProfile(profile, config.get('MOCK_ERROR_SEED', { infer: true })), judgeErrorRate };
   }
   return {
+    judgeErrorRate,
     seed: config.get('MOCK_ERROR_SEED', { infer: true }),
     rates: {
       valueChange: config.get('MOCK_ERROR_RATE_VALUE_CHANGE', { infer: true }),

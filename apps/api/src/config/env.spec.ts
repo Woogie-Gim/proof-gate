@@ -44,3 +44,18 @@ describe('createS3Client', () => {
     client.destroy();
   });
 });
+
+describe('validateEnv 판정 설정', () => {
+  it('판정은 기본으로 켜고 채택 신뢰도 0.9, 모의 오답 비율 0.1, 주입 프로필은 없음', () => {
+    const env = validateEnv(base);
+    expect(env).toMatchObject({ JUDGE_ENABLED: true, JUDGE_ADOPTED_CONFIDENCE: 0.9, MOCK_JUDGE_ERROR_RATE: 0.1 });
+    expect(env.MOCK_INJECTION_PROFILE).toBeUndefined();
+    expect(validateEnv({ ...base, MOCK_INJECTION_PROFILE: '' }).MOCK_INJECTION_PROFILE).toBeUndefined();
+  });
+
+  it('문자열 값을 변환하고 범위를 벗어나면 기동 중단', () => {
+    expect(validateEnv({ ...base, JUDGE_ENABLED: 'false', MOCK_INJECTION_PROFILE: 'realistic' })).toMatchObject({ JUDGE_ENABLED: false, MOCK_INJECTION_PROFILE: 'realistic' });
+    expect(() => validateEnv({ ...base, JUDGE_ADOPTED_CONFIDENCE: '1.5' })).toThrow('JUDGE_ADOPTED_CONFIDENCE');
+    expect(() => validateEnv({ ...base, MOCK_INJECTION_PROFILE: 'heavy' })).toThrow('MOCK_INJECTION_PROFILE');
+  });
+});

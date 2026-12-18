@@ -11,13 +11,19 @@ import { callValidated } from './llm-call';
 import type { LlmCallRecord, LlmCallStore } from './llm-call-ledger';
 import type { LlmConfig } from './llm-config';
 import type { LlmInput } from './llm.types';
+import { judgeOutputSchema } from './prompts/judge.v1';
+import { resolveExtraction } from '../confidence/judge-signal';
 
 const CONFIG: LlmConfig = {
   models: {
     small: { id: 'claude-haiku-5-5', pricing: { inputPerMTok: 0.1, outputPerMTok: 0.5 } },
     large: { id: 'claude-opus-5-5', pricing: { inputPerMTok: 4, outputPerMTok: 20 } },
   },
-  requests: { classify: { maxTokens: 2048, estimateOutputTokens: 50, effort: 'low' }, extract: { maxTokens: 4096, estimateOutputTokens: 200, effort: 'low' } },
+  requests: {
+    classify: { maxTokens: 2048, estimateOutputTokens: 50, effort: 'low' },
+    extract: { maxTokens: 4096, estimateOutputTokens: 200, effort: 'low' },
+    judge: { maxTokens: 2048, estimateOutputTokens: 2048, effort: 'low' },
+  },
 };
 
 const BANK_COPY = { type: 'BANK_COPY', accountHolder: '임연아', maskedAccountNumber: '648-****-***661' };
@@ -143,7 +149,7 @@ describe('ClaudeLlmProvider 요청', () => {
   it('프롬프트 버전을 단계별로 노출한다', () => {
     const { provider } = setup([]);
     expect(provider.model).toBe('claude-haiku-5-5');
-    expect(provider.promptVersions).toEqual({ classify: 'classify-v1', extract: 'extract-v1' });
+    expect(provider.promptVersions).toEqual({ classify: 'classify-v1', extract: 'extract-v1', judge: 'judge-v1' });
   });
 });
 
@@ -296,5 +302,53 @@ describe('대형 모델 경로', () => {
     });
     expect(client.requests[0]?.model).toBe('claude-opus-5-5');
     expect(store.records[0]).toMatchObject({ model: 'claude-opus-5-5', costUsd: costUsd(CONFIG.models.large.pricing, { inputTokens: 1000, outputTokens: 100 }) });
+  });
+});
+
+describe('불일치 필드 판정 (JUDGE)', () => {
+  const JUDGE_CONTEXT = { attempt: 1, documentId: 'doc-1', candidates: ['648-****-***661', '648-****-****661'] };
+  const judge = (provider: ClaudeLlmProvider) =>
+    callValidated((context) => provider.judgeField(input, 'BANK_COPY', 'maskedAccountNumber', { ...JUDGE_CONTEXT, ...context }), judgeOutputSchema('BANK_COPY', 'maskedAccountNumber'));
+
+  it('대형 모델에 필드 하나만 묻고 두 회차 값은 보내지 않으며 llm_calls에 JUDGE로 기록한다', async () => {
+    const { client, store, provider } = setup([message({ value: '648-****-***661' }, { input: 2600, output: 300 })]);
+    expect(await judge(provider)).toEqual({ ok: true, value: { value: '648-****-***661' }, attempts: 1 });
+    const request = client.requests[0];
+    expect(request?.model).toBe('claude-opus-5-5');
+    expect(request?.max_tokens).toBe(CONFIG.requests.judge.maxTokens);
+    const text = JSON.stringify(request?.messages);
+    expect(text).toContain('maskedAccountNumber');
+    expect(text).not.toContain('***661');
+    expect(store.records[0]).toMatchObject({ step: 'JUDGE', model: 'claude-opus-5-5', promptVersion: 'judge-v1', success: true });
+    expect(provider.promptVersions.judge).toBe('judge-v1');
+    expect(provider.judgeModel).toBe('claude-opus-5-5');
+  });
+
+  it('형식 위반은 1회 재시도하고, 끝내 실패하면 판정 실패로 신뢰도 0과 1회차 값', async () => {
+    const { store, provider } = setup([message({ value: '6481234661' }), message({ answer: '648-****-***661' })]);
+    const result = await judge(provider);
+    expect(result).toMatchObject({ ok: false, attempts: 2 });
+    expect(store.records.map((call) => call.success)).toEqual([false, false]);
+
+    const run1 = { type: 'BANK_COPY' as const, accountHolder: '임연아', maskedAccountNumber: '648-****-***661' };
+    const run2 = { ...run1, maskedAccountNumber: '648-****-****661' };
+    const resolved = resolveExtraction('BANK_COPY', run1, run2, [{ field: 'maskedAccountNumber', ok: result.ok, value: null, attempts: result.attempts }], { enabled: true, adoptedConfidence: 0.9 });
+    expect(resolved).toMatchObject({ fields: run1, documentConfidence: 0, judged: [{ field: 'maskedAccountNumber', outcome: 'FAILED' }] });
+  });
+
+  it('월 상한을 넘으면 대형 모델을 부르지 않고 BudgetExceededError를 낸다', async () => {
+    // 판정 1건 추정은 출력 2048토큰 전부로 약 $0.05라 남은 한도 $0.01에서 막힘
+    const { client, store, provider } = setup([message({ value: '648-****-***661' })], { spentBefore: 4.99, cap: 5 });
+    await expect(judge(provider)).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(client.requests).toHaveLength(0);
+    expect(store.records).toHaveLength(0);
+  });
+
+  it('추정 비용은 대형 단가와 판정 요청 설정을 쓴다', async () => {
+    const { provider } = setup([]);
+    const judgeCost = await provider.estimateJudgeCostUsd(input, 'BANK_COPY', 'maskedAccountNumber');
+    const extractCost = await provider.estimateCallCostUsd(input, 'EXTRACT', 'BANK_COPY');
+    expect(judgeCost.calibrated).toBe(judgeCost.worst);
+    expect(judgeCost.calibrated).toBeGreaterThan(extractCost.worst);
   });
 });

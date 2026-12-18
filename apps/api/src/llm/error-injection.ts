@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { addDays, createRng, deriveSeed, type Rng } from '@proofgate/eval';
 import { DOCUMENT_TYPES, type DocumentType, type ExtractedDocument } from '@proofgate/schema';
 
@@ -17,6 +18,8 @@ export interface InjectionConfig {
   style?: PerturbStyle;
   // realistic에서 값 변경과 회차 불일치가 금액, 날짜, 항목을 고를 확률 (나머지는 문자열 필드)
   numericShare?: number;
+  // 모의 대형 모델 판정의 오답 비율, 근거 없는 가정 (SPEC 7.3 모의 판정)
+  judgeErrorRate?: number;
 }
 
 // 균등 주입 종류별 비율, 이전 기준선 비교용 uniform과 검출 경로 확인용 stress (SPEC 7.3)
@@ -259,4 +262,32 @@ export function planInjections(config: InjectionConfig, fileHash: string, level?
   );
   if (doubleFormatFailure) kinds.push('formatViolation');
   return kinds;
+}
+
+// 판정 형식 위반 난수열을 추출 시도와 구분하는 값
+const JUDGE_SALT = 7;
+
+// 모의 판정 출력 { value }, 정답을 돌려주되 judgeErrorRate 비율로 오답 (SPEC 7.3 모의 판정)
+// 오답은 정답이 아닌 후보(두 회차 값)가 있으면 그 값, 없으면 정답 변형. 형식 위반은 추출과 같은 비율로 시도마다 주입
+export function judgeWithInjection(
+  config: InjectionConfig,
+  fileHash: string,
+  truth: ExtractedDocument,
+  field: string,
+  candidates: readonly unknown[],
+  attempt: number,
+  level?: number,
+): unknown {
+  const fields: Fields = truth;
+  const fieldIndex = Object.keys(fields).indexOf(field);
+  const truthValue = fields[field] ?? null;
+  if (fires(config, fileHash, 'formatViolation', level, JUDGE_SALT, fieldIndex, attempt)) {
+    return { answer: truthValue };
+  }
+  const rng = createRng(deriveSeed(config.seed, fileHash, 'judge', fieldIndex));
+  if (!rng.chance(config.judgeErrorRate ?? 0)) {
+    return { value: truthValue };
+  }
+  const wrong = candidates.find((candidate) => candidate !== null && !isDeepStrictEqual(candidate, truthValue));
+  return { value: wrong !== undefined ? wrong : changeValue(config, field, truthValue, rng) };
 }

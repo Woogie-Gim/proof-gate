@@ -1,12 +1,13 @@
 import { documentSchemas, type DocumentType } from '@proofgate/schema';
-import { classifyWithInjection, extractWithInjection, type InjectionConfig } from './error-injection';
-import type { CallContext, LlmInput, LlmProvider } from './llm.types';
+import { classifyWithInjection, extractWithInjection, type InjectionConfig, judgeWithInjection } from './error-injection';
+import type { CallContext, JudgeContext, LlmInput, LlmProvider } from './llm.types';
 import type { MockFixture, MockFixtureIndex } from './mock-fixtures';
 
 // MOCK_LLM=true 제공자, 파일 해시로 정답 라벨을 찾아 돌려주고 설정 비율만큼 오류 주입
 export class MockLlmProvider implements LlmProvider {
   readonly model = 'mock';
-  readonly promptVersions = { classify: 'mock-v1', extract: 'mock-v1' };
+  readonly promptVersions = { classify: 'mock-v1', extract: 'mock-v1', judge: 'mock-v1' };
+  readonly judgeModel = 'mock-large';
   // 재업로드 시 모델 호출이 없었는지 확인하기 위한 누적 호출 수
   callCount = 0;
 
@@ -31,6 +32,17 @@ export class MockLlmProvider implements LlmProvider {
         return { type, ...Object.fromEntries(keys.map((key) => [key, null])) };
       }
       return extractWithInjection(this.injection, input.fileHash, fixture.fields, runNo, context.attempt, fixture.level);
+    });
+  }
+
+  // 모의 대형 모델 판정, 유형이 다르면 읽을 값이 없으므로 null
+  judgeField(input: LlmInput, type: DocumentType, field: string, context: JudgeContext): Promise<unknown> {
+    return this.respond(() => {
+      const fixture = this.fixtureFor(input.fileHash);
+      if (fixture.fields.type !== type) {
+        return { value: null };
+      }
+      return judgeWithInjection(this.injection, input.fileHash, fixture.fields, field, context.candidates, context.attempt, fixture.level);
     });
   }
 

@@ -26,7 +26,7 @@ const requestSchema = z
 export const llmConfigFileSchema = z.object({
   models: z.object({ small: z.string().min(1), large: z.string().min(1) }),
   pricing: z.record(z.string(), modelPricingSchema),
-  requests: z.object({ classify: requestSchema, extract: requestSchema }),
+  requests: z.object({ classify: requestSchema, extract: requestSchema, judge: requestSchema }),
   // 보정값의 근거 메모
   outputCalibration: z.string().optional(),
   pricingSource: z.url(),
@@ -44,7 +44,7 @@ export interface ResolvedModel {
 
 export interface LlmConfig {
   models: Record<ModelTier, ResolvedModel>;
-  requests: { classify: LlmRequestConfig; extract: LlmRequestConfig };
+  requests: { classify: LlmRequestConfig; extract: LlmRequestConfig; judge: LlmRequestConfig };
 }
 
 export interface ModelOverrides {

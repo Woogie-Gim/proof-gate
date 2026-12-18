@@ -1,7 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  billItemSchema,
   documentSchemas,
+  type DocumentType,
   documentTypeSchema,
   type ExtractedDocument,
   extractedDocumentSchema,
@@ -11,6 +13,7 @@ import { z } from 'zod';
 import { AuditService } from '../audit/audit.service';
 import type { Env } from '../config/env';
 import { computeConfidence } from '../confidence/field-confidence';
+import { type FieldJudgment, type JudgeSettings, type ResolvedExtraction, resolveExtraction, selectJudgeTargets } from '../confidence/judge-signal';
 import { sniffMimeType } from '../documents/mime';
 import type { Document } from '../generated/prisma/client';
 import type { DocumentStatus, PipelineStepName } from '../generated/prisma/enums';
@@ -18,6 +21,7 @@ import { BudgetExceededError } from '../llm/budget-guard';
 import { UnsupportedInputError } from '../llm/image-input';
 import { callValidated } from '../llm/llm-call';
 import { LLM_PROVIDER, type LlmInput, type LlmProvider } from '../llm/llm.types';
+import { judgeOutputSchema } from '../llm/prompts/judge.v1';
 import { PrismaService } from '../prisma/prisma.service';
 import { PipelineQueueService } from '../queue/pipeline-queue.service';
 import { classifyOutcome } from '../routing/classify-outcome';
@@ -57,6 +61,16 @@ export const extractResultSchema = z.object({
   schemaInvalid: z.boolean(),
 });
 
+// 판정 결과, value는 필드 값 그대로(문자열, 금액, 항목 배열) 또는 null
+const judgmentSchema = z.object({
+  field: z.string(),
+  ok: z.boolean(),
+  value: z.union([z.string(), z.number(), z.array(billItemSchema), z.null()]),
+  attempts: z.int(),
+});
+
+export const judgeResultSchema = z.object({ judgments: z.array(judgmentSchema) });
+
 const evidenceSchema = z.object({
   documentId: z.string(),
   claimId: z.string().optional(),
@@ -86,6 +100,9 @@ export const routeResultSchema = z.object({
 
 type ExtractRun = z.infer<typeof extractRunSchema>;
 type ExtractResult = z.infer<typeof extractResultSchema>;
+
+// 규칙과 분기에 쓰는 추출 결과, EXTRACT와 JUDGE 결과를 결합한 값 (SPEC 7.5)
+type ResolvedResult = ResolvedExtraction & { schemaInvalid: boolean };
 
 // 분기 전 상태 순서, advance는 이 순서에서 앞 상태일 때만 갱신
 const PROGRESS: readonly DocumentStatus[] = ['UPLOADED', 'MASKED', 'CLASSIFIED', 'EXTRACTED', 'VALIDATED'];
@@ -179,7 +196,7 @@ export class PipelineService {
     if (type === null) {
       throw new Error(`분류 전 문서 추출 요청: ${doc.id}`);
     }
-    await this.runner.run(
+    const { result: extracted } = await this.runner.run(
       this.target(doc),
       'EXTRACT',
       extractResultSchema,
@@ -215,8 +232,40 @@ export class PipelineService {
       },
       this.stepModel('EXTRACT'),
     );
+    await this.judge(doc, type, extracted);
     await this.advance(doc, 'EXTRACTED');
     await this.enqueueValidateIfReady(doc.claimId);
+  }
+
+  // 두 회차가 어긋난 필드만 대형 모델로 다시 읽음, 대상이 없거나 판정이 꺼져 있으면 호출하지 않음 (SPEC 7.5)
+  private async judge(doc: Document, type: DocumentType, extracted: ExtractResult): Promise<void> {
+    const [run1, run2] = extracted.runs.map((run) => (run.ok ? run.fields : null));
+    const targets = selectJudgeTargets(type, run1 ?? null, run2 ?? null);
+    if (!this.judgeSettings().enabled || targets.length === 0) {
+      return;
+    }
+    await this.runner.run(
+      this.target(doc),
+      'JUDGE',
+      judgeResultSchema,
+      async () => {
+        const input = await this.llmInput(doc);
+        const judgments: z.infer<typeof judgmentSchema>[] = [];
+        for (const field of targets) {
+          const candidates = [run1, run2].map((run) => (run as Record<string, unknown> | null | undefined)?.[field] ?? null);
+          const output = await callValidated(
+            (context) => this.llm.judgeField(input, type, field, { ...context, documentId: doc.id, candidates }),
+            judgeOutputSchema(type, field),
+          ).catch((error: unknown) => {
+            throw unrecoverableIfBudget(error);
+          });
+          const value = output.ok ? judgmentSchema.shape.value.parse(output.value.value) : null;
+          judgments.push({ field, ok: output.ok, value, attempts: output.attempts });
+        }
+        return { judgments };
+      },
+      this.judgeStepModel(doc.fileHash),
+    );
   }
 
   // 상태 커밋 뒤 호출, claim에 EXTRACTED 전 문서가 없으면 유형이 정해진 문서 전체의 VALIDATE 등록
@@ -252,7 +301,7 @@ export class PipelineService {
   private async ruleDocument(doc: Document, requireExtract = true): Promise<RuleDocument> {
     const base = { documentId: doc.id, claimId: doc.claimId, fileHash: doc.fileHash, type: doc.type };
     if (doc.type === null) return { ...base, fields: null };
-    const result = requireExtract ? await this.extractResultOf(doc.fileHash) : await this.extractResultIfDone(doc.fileHash);
+    const result = await this.resolvedResultOf(doc.fileHash, requireExtract);
     return { ...base, fields: result?.fields ?? null };
   }
 
@@ -279,7 +328,10 @@ export class PipelineService {
   // 위반, 스키마 위반, null, 신뢰도로 분기하고 검수 대상이면 검수 작업 생성
   private async route(doc: Document): Promise<void> {
     const { result } = await this.runner.run(this.target(doc), 'ROUTE', routeResultSchema, async () => {
-      const extract = await this.extractResultOf(doc.fileHash);
+      const extract = await this.resolvedResultOf(doc.fileHash, true);
+      if (extract === null) {
+        throw new Error(`EXTRACT 미완료: ${doc.fileHash}`);
+      }
       const validation = await this.documentStepResult(doc.id, 'VALIDATE', validateResultSchema);
       const threshold = await this.confidenceThreshold();
       const decision = decideRoute({
@@ -313,6 +365,51 @@ export class PipelineService {
   private stepModel(step: 'CLASSIFY' | 'EXTRACT'): StepModel {
     const promptVersion = step === 'CLASSIFY' ? this.llm.promptVersions.classify : this.llm.promptVersions.extract;
     return { model: this.llm.model, promptVersion };
+  }
+
+  // 판정 단계 키는 같은 내용의 EXTRACT 키에 대형 모델과 판정 프롬프트 버전을 더함 (SPEC 7.2)
+  private judgeStepModel(fileHash: string): StepModel {
+    const upstreamKey = contentKey('EXTRACT', fileHash, this.stepModel('EXTRACT'));
+    if (upstreamKey === null) {
+      throw new Error('EXTRACT 키 계산 실패');
+    }
+    return { model: this.llm.judgeModel, promptVersion: this.llm.promptVersions.judge, upstreamKey };
+  }
+
+  private judgeSettings(): JudgeSettings {
+    return {
+      enabled: this.config.get('JUDGE_ENABLED', { infer: true }),
+      adoptedConfidence: this.config.get('JUDGE_ADOPTED_CONFIDENCE', { infer: true }),
+    };
+  }
+
+  // EXTRACT 결과에 판정 결과를 결합, required면 EXTRACT와 필요한 JUDGE가 끝나 있어야 함
+  // 앞선 claim 문서(required false)는 판정 전이면 판정 없음(0.5, 1회차 값)으로 봄
+  private async resolvedResultOf(fileHash: string, required: boolean): Promise<ResolvedResult | null> {
+    const extract = required ? await this.extractResultOf(fileHash) : await this.extractResultIfDone(fileHash);
+    if (extract === null) {
+      return null;
+    }
+    const [run1, run2] = extract.runs.map((run) => (run.ok ? run.fields : null));
+    const settings = this.judgeSettings();
+    const needsJudge = settings.enabled && selectJudgeTargets(extract.type, run1 ?? null, run2 ?? null).length > 0;
+    const judgments = needsJudge ? await this.judgmentsOf(fileHash, required) : [];
+    return { ...resolveExtraction(extract.type, run1 ?? null, run2 ?? null, judgments, settings), schemaInvalid: extract.schemaInvalid };
+  }
+
+  private async judgmentsOf(fileHash: string, required: boolean): Promise<FieldJudgment[]> {
+    const contentHash = contentKey('JUDGE', fileHash, this.judgeStepModel(fileHash));
+    if (contentHash === null) {
+      throw new Error('JUDGE 키 계산 실패');
+    }
+    const row = await this.prisma.pipelineStep.findUnique({ where: { contentHash_step: { contentHash, step: 'JUDGE' } } });
+    if (row?.status !== 'SUCCEEDED') {
+      if (required) {
+        throw new Error(`JUDGE 미완료: ${fileHash}`);
+      }
+      return [];
+    }
+    return judgeResultSchema.parse(row.result).judgments;
   }
 
   // 모델 입력은 마스킹본만 사용

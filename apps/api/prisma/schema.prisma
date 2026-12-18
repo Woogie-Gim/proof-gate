@@ -48,6 +48,7 @@ enum PipelineStepName {
   MASK
   CLASSIFY
   EXTRACT
+  JUDGE
   VALIDATE
   ROUTE
   POST
