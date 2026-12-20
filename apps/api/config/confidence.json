@@ -1,0 +1,6 @@
+{
+  "version": "confidence-v2",
+  "formats": [
+    { "type": "BANK_COPY", "field": "maskedAccountNumber", "patterns": ["^\\d{3}-\\*{4}-\\*{3}\\d{3}$"] }
+  ]
+}
