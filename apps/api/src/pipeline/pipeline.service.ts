@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   billItemSchema,
@@ -13,7 +13,10 @@ import { z } from 'zod';
 import { AuditService } from '../audit/audit.service';
 import type { Env } from '../config/env';
 import { computeConfidence } from '../confidence/field-confidence';
-import { type FieldJudgment, type JudgeSettings, type ResolvedExtraction, resolveExtraction, selectJudgeTargets } from '../confidence/judge-signal';
+import { capsNotBelow, type ConfidenceConfig } from '../confidence/confidence-config';
+import { CONFIDENCE_CONFIG } from '../confidence/confidence.module';
+import { type QualityInput, qualityInputOf, type ResolvedContinuous, resolveContinuous } from '../confidence/continuous-confidence';
+import { type FieldJudgment, type JudgeSettings, selectJudgeTargets } from '../confidence/judge-signal';
 import { sniffMimeType } from '../documents/mime';
 import type { Document } from '../generated/prisma/client';
 import type { DocumentStatus, PipelineStepName } from '../generated/prisma/enums';
@@ -25,7 +28,7 @@ import { judgeOutputSchema } from '../llm/prompts/judge.v1';
 import { PrismaService } from '../prisma/prisma.service';
 import { measureImageQuality, qualityResultSchema } from '../quality/measure-image';
 import { QUALITY_CONFIG } from '../quality/quality.module';
-import type { QualityConfig } from '../quality/quality-score';
+import { type QualityConfig, unknownQualityScore } from '../quality/quality-score';
 import { PipelineQueueService } from '../queue/pipeline-queue.service';
 import { classifyOutcome } from '../routing/classify-outcome';
 import { decideRoute } from '../routing/decide-route';
@@ -99,13 +102,17 @@ export const routeResultSchema = z.object({
   reasons: z.array(z.string()),
   documentConfidence: z.number(),
   threshold: z.number(),
+  // 결합 근거, 2026-12-20 이전 행에는 없음
+  quality: z.object({ score: z.number(), grade: z.string(), known: z.boolean() }).optional(),
+  formatViolations: z.array(z.string()).optional(),
+  confidenceVersion: z.string().optional(),
 });
 
 type ExtractRun = z.infer<typeof extractRunSchema>;
 type ExtractResult = z.infer<typeof extractResultSchema>;
 
-// 규칙과 분기에 쓰는 추출 결과, EXTRACT와 JUDGE 결과를 결합한 값 (SPEC 7.5)
-type ResolvedResult = ResolvedExtraction & { schemaInvalid: boolean };
+// 규칙과 분기에 쓰는 추출 결과, EXTRACT, JUDGE, QUALITY 결과를 결합한 값 (SPEC 7.5)
+type ResolvedResult = ResolvedContinuous & { schemaInvalid: boolean };
 
 // 분기 전 상태 순서, advance는 이 순서에서 앞 상태일 때만 갱신
 const PROGRESS: readonly DocumentStatus[] = ['UPLOADED', 'MASKED', 'CLASSIFIED', 'EXTRACTED', 'VALIDATED'];
@@ -121,6 +128,8 @@ export const CONFIDENCE_THRESHOLD_KEY = 'confidence_threshold';
 // 업로드부터 분기까지 단계 실행, SPEC 7.1
 @Injectable()
 export class PipelineService {
+  private readonly logger = new Logger(PipelineService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
@@ -130,6 +139,7 @@ export class PipelineService {
     private readonly config: ConfigService<Env, true>,
     @Inject(LLM_PROVIDER) private readonly llm: LlmProvider,
     @Inject(QUALITY_CONFIG) private readonly quality: QualityConfig,
+    @Inject(CONFIDENCE_CONFIG) private readonly confidence: ConfidenceConfig,
   ) {}
 
   async handle(step: PipelineStepName, documentId: string): Promise<void> {
@@ -356,6 +366,10 @@ export class PipelineService {
       }
       const validation = await this.documentStepResult(doc.id, 'VALIDATE', validateResultSchema);
       const threshold = await this.confidenceThreshold();
+      const uncapped = capsNotBelow(this.confidence, threshold);
+      if (uncapped.length > 0) {
+        this.logger.warn(`불량 이미지 채택 상한이 임계값 ${threshold} 이상인 필드군: ${uncapped.join(', ')} (SPEC 7.5)`);
+      }
       const decision = decideRoute({
         violations: validation.violations,
         schemaInvalid: extract.schemaInvalid,
@@ -366,7 +380,14 @@ export class PipelineService {
       if (decision.route === 'NEEDS_REVIEW') {
         await this.ensureReviewTask(doc.id, decision.reasons);
       }
-      return { ...decision, documentConfidence: extract.documentConfidence, threshold };
+      return {
+        ...decision,
+        documentConfidence: extract.documentConfidence,
+        threshold,
+        quality: extract.quality,
+        formatViolations: extract.formatViolations.map((violation) => violation.field),
+        confidenceVersion: this.confidence.version,
+      };
     });
     await this.advance(doc, result.route);
   }
@@ -416,7 +437,16 @@ export class PipelineService {
     const settings = this.judgeSettings();
     const needsJudge = settings.enabled && selectJudgeTargets(extract.type, run1 ?? null, run2 ?? null).length > 0;
     const judgments = needsJudge ? await this.judgmentsOf(fileHash, required) : [];
-    return { ...resolveExtraction(extract.type, run1 ?? null, run2 ?? null, judgments, settings), schemaInvalid: extract.schemaInvalid };
+    const quality = await this.qualityOf(fileHash);
+    return { ...resolveContinuous(extract.type, run1 ?? null, run2 ?? null, judgments, settings, quality, this.confidence), schemaInvalid: extract.schemaInvalid };
+  }
+
+  // 같은 파일의 QUALITY 결과, 없거나 실패면 품질 미상 (SPEC 7.10)
+  private async qualityOf(fileHash: string): Promise<QualityInput> {
+    const contentHash = contentKey('QUALITY', fileHash, this.qualityStepModel());
+    const row = contentHash === null ? null : await this.prisma.pipelineStep.findUnique({ where: { contentHash_step: { contentHash, step: 'QUALITY' } } });
+    const result = row?.status === 'SUCCEEDED' ? qualityResultSchema.parse(row.result) : null;
+    return qualityInputOf(result, unknownQualityScore(this.quality));
   }
 
   private async judgmentsOf(fileHash: string, required: boolean): Promise<FieldJudgment[]> {

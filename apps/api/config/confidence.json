@@ -1,6 +1,22 @@
 {
   "version": "confidence-v2",
+  "fieldGroups": {
+    "claimant": "name",
+    "accountHolder": "name",
+    "patientName": "name",
+    "hospital": "name",
+    "items": "items",
+    "maskedAccountNumber": "account"
+  },
+  "defaultGroup": "numeric",
+  "qualityWeights": {
+    "agree": { "name": 0.15, "items": 0.1, "account": 0.05, "numeric": 0 },
+    "adopted": { "name": 0.3, "items": 0.15, "account": 0.15, "numeric": 0.15 }
+  },
+  "poorAdoptedCap": { "name": 0.7, "items": 0.7, "account": 0.7, "numeric": 0.7 },
+  "documentQualityWeight": 0.05,
   "formats": [
     { "type": "BANK_COPY", "field": "maskedAccountNumber", "patterns": ["^\\d{3}-\\*{4}-\\*{3}\\d{3}$"] }
-  ]
+  ],
+  "basis": "2026-12-20 실모델 개발용 50세트 필드군 x 품질 등급별 오답률 (SPEC 7.5)"
 }
