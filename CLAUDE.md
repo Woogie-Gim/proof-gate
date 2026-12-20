@@ -41,6 +41,7 @@ pnpm --filter api eval:run -- --mode real --levels 1,2,3 --sample packages/eval/
 pnpm --filter api eval:run -- --skip-none --judge on --docs  # 회차 불일치 필드 판정 신호를 켠 모의 평가 (모의 판정 오답 비율 --judge-error-rate는 가정값, 기본은 판정 끔)
 pnpm --filter api judge:real -- --report <실모델 리포트.json> --dry-run  # 실모델 리포트의 회차 불일치 필드만 대형 모델로 재판정 (ANTHROPIC_API_KEY 필요, 실행 전 추정 표시, --limit 기본 0.5달러로 실제 누적 비용 기준 중단, 개발용만, check와 CI 제외)
 pnpm --filter api quality:measure -- --docs  # 개발용 렌더 PNG 품질 지표 분포와 단계별 등급 분포 (홀드아웃 제외, --from으로 저장 지표 재사용, check 제외)
+pnpm --filter api curve -- --docs  # 저장된 실모델 결과와 판정으로 신뢰도 임계값 곡선 재계산, 모의는 주입 재연 (모델 API와 DB 호출 없음, 네트워크 차단, 개발용만, --skip-mock은 실모델만, --docs는 docs/eval/curve-*.{json,md,png})
 pnpm --filter api eval:real   # 실모델 소규모 수동 평가 (ANTHROPIC_API_KEY와 로컬 Postgres, 렌더 결과 필요, 실행 전 예상 비용 표시, check와 CI 제외)
 pnpm --filter api flow:real   # 실모델 워커로 업로드부터 분기까지 확인 (ANTHROPIC_API_KEY와 로컬 인프라, 렌더 결과 필요, 실행 전 예상 비용 표시, 파이프라인 테이블을 비움, check와 CI 제외)
 ```

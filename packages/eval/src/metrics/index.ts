@@ -8,3 +8,6 @@ export * from './report.js';
 export * from './types.js';
 export * from './merge.js';
 export * from './judge-eval.js';
+export * from './clopper-pearson.js';
+export * from './threshold-curve.js';
+export * from './curve-chart.js';

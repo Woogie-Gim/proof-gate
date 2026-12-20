@@ -20,6 +20,7 @@
     "eval:real": "tsx scripts/eval-real.ts",
     "judge:real": "tsx scripts/judge-real.ts",
     "quality:measure": "tsx scripts/quality-measure.ts",
+    "curve": "tsx scripts/confidence-curve.ts",
     "flow:real": "nest build && tsx scripts/flow-real.ts",
     "eval:run": "nest build && tsx scripts/eval-run.ts"
   },
