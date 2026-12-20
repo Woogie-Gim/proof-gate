@@ -24,7 +24,7 @@ export const API_DIR = resolve(__dirname, '..');
 export const EVAL_OUT = join(REPO_ROOT, 'packages/eval/out');
 export const RENDER_DIR = join(EVAL_OUT, 'render');
 export const FINAL_STATUSES = ['AUTO_APPROVED', 'NEEDS_REVIEW'] as const;
-export const CONTENT_STEPS = ['MASK', 'CLASSIFY', 'EXTRACT'] as const;
+export const CONTENT_STEPS = ['MASK', 'QUALITY', 'CLASSIFY', 'EXTRACT'] as const;
 
 export interface SetFile {
   docId: string;

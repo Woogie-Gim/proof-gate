@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "PipelineStepName" ADD VALUE 'QUALITY' BEFORE 'CLASSIFY';

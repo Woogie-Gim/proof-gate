@@ -8,7 +8,7 @@ export type StepDecision = 'insert' | 'reuse' | 'retry' | 'busy';
 export const STALE_RUNNING_MS = 5 * 60_000;
 
 // 파일 내용만으로 결과가 정해져 content_hash로 재사용하는 단계
-export const CONTENT_STEPS: ReadonlySet<PipelineStepName> = new Set(['MASK', 'CLASSIFY', 'EXTRACT', 'JUDGE']);
+export const CONTENT_STEPS: ReadonlySet<PipelineStepName> = new Set(['MASK', 'QUALITY', 'CLASSIFY', 'EXTRACT', 'JUDGE']);
 
 export interface ExistingStep {
   status: StepStatus;

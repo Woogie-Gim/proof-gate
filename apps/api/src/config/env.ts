@@ -22,6 +22,8 @@ export const envSchema = z.object({
   ANTHROPIC_API_KEY: z.string().optional(),
   // 모델 ID와 단가 설정 파일(apps/api 기준), 모델 ID 환경변수가 비어 있으면 파일 기본값
   LLM_CONFIG_PATH: z.string().min(1).default('config/llm.json'),
+  // 이미지 품질 지표 정규화와 등급 경계 설정 파일(apps/api 기준), SPEC 7.10
+  QUALITY_CONFIG_PATH: z.string().min(1).default('config/quality.json'),
   LLM_MODEL_SMALL: z.string().optional().transform((value) => value || undefined),
   LLM_MODEL_LARGE: z.string().optional().transform((value) => value || undefined),
   // 모델 입력 이미지 긴 변 상한(px), 바꾸면 프롬프트 버전을 올림 (SPEC 7.2)

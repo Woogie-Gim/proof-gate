@@ -46,6 +46,7 @@ enum DocumentStatus {
 
 enum PipelineStepName {
   MASK
+  QUALITY
   CLASSIFY
   EXTRACT
   JUDGE

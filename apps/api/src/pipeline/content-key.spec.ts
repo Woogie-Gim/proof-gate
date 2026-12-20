@@ -32,6 +32,13 @@ describe('contentKey', () => {
     expect(contentKey('CLASSIFY', FILE_HASH, HAIKU)).toBe(contentKey('CLASSIFY', FILE_HASH, { ...HAIKU }));
   });
 
+  it('QUALITY는 file_hash, quality, 품질 버전의 sha256이고 버전이 바뀌면 키가 바뀐다', () => {
+    const quality = { model: 'quality', promptVersion: 'quality-v1' };
+    expect(contentKey('QUALITY', FILE_HASH, quality)).toBe(sha256Hex(Buffer.from(`${FILE_HASH}:quality:quality-v1`)));
+    expect(contentKey('QUALITY', FILE_HASH, { ...quality, promptVersion: 'quality-v2' })).not.toBe(contentKey('QUALITY', FILE_HASH, quality));
+    expect(() => contentKey('QUALITY', FILE_HASH)).toThrow('모델과 프롬프트 버전');
+  });
+
   it('모델 단계에 모델 정보가 없으면 오류', () => {
     expect(() => contentKey('CLASSIFY', FILE_HASH)).toThrow('모델과 프롬프트 버전');
   });

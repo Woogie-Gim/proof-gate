@@ -9,6 +9,7 @@ import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
 import { MockLlmProvider } from '../src/llm/mock-llm.provider';
 import { contentKey } from '../src/pipeline/content-key';
 import { PipelineQueueService } from '../src/queue/pipeline-queue.service';
+import { loadQualityConfig } from '../src/quality/quality-score';
 import {
   CONTENT_STEPS,
   EVAL_OUT,
@@ -235,9 +236,11 @@ function reportInjection(injection: InjectionConfig, outcomes: SetOutcome[]): vo
 
 // 모의 제공자의 모델과 프롬프트 버전으로 계산한 내용 단계 키 (SPEC 7.2)
 const mockProvider = new MockLlmProvider({}, NO_INJECTION);
+const qualityVersion = loadQualityConfig('config/quality.json').version;
 function contentKeysOf(fileHash: string): string[] {
   const keys = [
     contentKey('MASK', fileHash),
+    contentKey('QUALITY', fileHash, { model: 'quality', promptVersion: qualityVersion }),
     contentKey('CLASSIFY', fileHash, { model: mockProvider.model, promptVersion: mockProvider.promptVersions.classify }),
     contentKey('EXTRACT', fileHash, { model: mockProvider.model, promptVersion: mockProvider.promptVersions.extract }),
   ];
@@ -267,8 +270,8 @@ async function duplicateChecks(original: SetOutcome | undefined): Promise<void> 
   const stepOf = (result: unknown) => z.object({ step: z.string() }).safeParse(result).data?.step;
   const contentStarted = logs.filter((log) => log.action === 'STEP_STARTED' && CONTENT_STEPS.some((step) => step === stepOf(log.result))).length;
   const contentReused = logs.filter((log) => log.action === 'STEP_REUSED' && CONTENT_STEPS.some((step) => step === stepOf(log.result))).length;
-  check(contentStarted === 0, `새 문서의 MASK, CLASSIFY, EXTRACT 실행 0건 (모델 호출 없음)`);
-  check(contentReused === hashes.length * CONTENT_STEPS.length, `내용 단계 STEP_REUSED ${contentReused}건 = 문서 ${hashes.length} x 3`);
+  check(contentStarted === 0, `새 문서의 MASK, QUALITY, CLASSIFY, EXTRACT 실행 0건 (모델 호출 없음)`);
+  check(contentReused === hashes.length * CONTENT_STEPS.length, `내용 단계 STEP_REUSED ${contentReused}건 = 문서 ${hashes.length} x ${CONTENT_STEPS.length}`);
 
   // 같은 파일을 새 claim으로 다시 내면 R-03 SAME_FILE로 검수 (SPEC 4.1)
   const r03 = await prisma.validation.findMany({ where: { documentId: { in: newDocIds }, ruleId: 'R-03' }, select: { passed: true, detail: true } });
@@ -288,16 +291,18 @@ async function duplicateChecks(original: SetOutcome | undefined): Promise<void> 
   const reusedBefore = await prisma.auditLog.count({ where: { documentId: doc.id, action: 'STEP_REUSED' } });
   const startedBefore = await prisma.auditLog.count({ where: { action: 'STEP_STARTED' } });
 
+  // MASK, QUALITY, CLASSIFY, EXTRACT, VALIDATE, ROUTE (판정 대상이 없으면 JUDGE 없음)
+  const expectedReused = 6;
   await pipelineQueue.enqueue(doc.id, 'MASK');
   const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline && (await prisma.auditLog.count({ where: { documentId: doc.id, action: 'STEP_REUSED' } })) < reusedBefore + 5) {
+  while (Date.now() < deadline && (await prisma.auditLog.count({ where: { documentId: doc.id, action: 'STEP_REUSED' } })) < reusedBefore + expectedReused) {
     await sleep(300);
   }
   await sleep(1000);
 
   const reusedAfter = await prisma.auditLog.count({ where: { documentId: doc.id, action: 'STEP_REUSED' } });
   const after = await prisma.document.findUniqueOrThrow({ where: { id: doc.id } });
-  check(reusedAfter - reusedBefore === 5, `5개 단계 모두 STEP_REUSED (${reusedAfter - reusedBefore}건)`);
+  check(reusedAfter - reusedBefore === expectedReused, `${expectedReused}개 단계 모두 STEP_REUSED (${reusedAfter - reusedBefore}건)`);
   check((await prisma.auditLog.count({ where: { action: 'STEP_STARTED' } })) === startedBefore, '새로 실행된 단계 0건');
   check((await attemptsOf()) === attemptsBefore, `attempts 합계 그대로 ${attemptsBefore}`);
   check(after.status === doc.status, `문서 상태 그대로 ${after.status}`);

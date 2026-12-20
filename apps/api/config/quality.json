@@ -1,0 +1,13 @@
+{
+  "version": "quality-v1",
+  "resizeMaxEdge": 1000,
+  "metrics": {
+    "edge": { "bad": 60, "good": 180, "weight": 0.3 },
+    "noise": { "bad": 6, "good": 0.5, "weight": 0.25 },
+    "contrast": { "bad": 0.25, "good": 0.6, "weight": 0.2 },
+    "skew": { "bad": 4, "good": 0, "weight": 0.15 },
+    "margin": { "bad": 0, "good": 0.05, "weight": 0.1 }
+  },
+  "grades": { "good": 0.75, "fair": 0.5 },
+  "basis": "2026-12-20 개발용 1,980장 측정(docs/eval/quality-dev.md): 점수 L1 최소 0.817, L2 0.637~0.928, L3 최대 0.418. fair는 L3 최대와 L2 최소 사이, good은 L1 p5(0.821) 아래 (SPEC 7.10)"
+}

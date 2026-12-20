@@ -23,6 +23,9 @@ import { callValidated } from '../llm/llm-call';
 import { LLM_PROVIDER, type LlmInput, type LlmProvider } from '../llm/llm.types';
 import { judgeOutputSchema } from '../llm/prompts/judge.v1';
 import { PrismaService } from '../prisma/prisma.service';
+import { measureImageQuality, qualityResultSchema } from '../quality/measure-image';
+import { QUALITY_CONFIG } from '../quality/quality.module';
+import type { QualityConfig } from '../quality/quality-score';
 import { PipelineQueueService } from '../queue/pipeline-queue.service';
 import { classifyOutcome } from '../routing/classify-outcome';
 import { decideRoute } from '../routing/decide-route';
@@ -126,6 +129,7 @@ export class PipelineService {
     private readonly audit: AuditService,
     private readonly config: ConfigService<Env, true>,
     @Inject(LLM_PROVIDER) private readonly llm: LlmProvider,
+    @Inject(QUALITY_CONFIG) private readonly quality: QualityConfig,
   ) {}
 
   async handle(step: PipelineStepName, documentId: string): Promise<void> {
@@ -133,6 +137,8 @@ export class PipelineService {
     switch (step) {
       case 'MASK':
         return this.mask(doc);
+      case 'QUALITY':
+        throw new Error('QUALITY는 MASK 잡 안에서 실행, 별도 잡 없음');
       case 'CLASSIFY':
         return this.classify(doc);
       case 'EXTRACT':
@@ -155,7 +161,23 @@ export class PipelineService {
       return { maskedS3Key: key, mode: 'COPY' as const };
     });
     await this.advance(doc, 'MASKED', { maskedS3Key: result.maskedS3Key });
+    await this.measureQuality(doc, result.maskedS3Key);
     await this.queue.enqueue(doc.id, 'CLASSIFY');
+  }
+
+  // 마스킹본 이미지 품질, 같은 파일과 품질 버전이면 재사용 (SPEC 7.10)
+  private async measureQuality(doc: Document, maskedS3Key: string): Promise<void> {
+    await this.runner.run(
+      this.target(doc),
+      'QUALITY',
+      qualityResultSchema,
+      async () => measureImageQuality(await this.storage.get(maskedS3Key), this.quality),
+      this.qualityStepModel(),
+    );
+  }
+
+  private qualityStepModel(): StepModel {
+    return { model: 'quality', promptVersion: this.quality.version };
   }
 
   // 분류 출력이 재시도 후에도 스키마 위반이면 CLASSIFY_FAILED로 검수 큐, claim의 나머지 문서는 계속 진행
