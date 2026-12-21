@@ -17,6 +17,7 @@ import {
   DatasetVersionError,
   type EvalCase,
   type EvalDocument,
+  type ConfidenceMeta,
   type EvalReport,
   HOLDOUT_WARNING,
   manifestMismatches,
@@ -39,6 +40,8 @@ import {
 import { documentTypeSchema } from '@proofgate/schema';
 import { config } from 'dotenv';
 import { z } from 'zod';
+import { loadConfidenceConfig } from '../src/confidence/confidence-config';
+import { CONFIDENCE_PRESETS, confidencePreset } from '../src/confidence/confidence-presets';
 import { type Env, envSchema } from '../src/config/env';
 import { createClaudeProvider } from '../src/llm/claude-provider.factory';
 import { roundUsd } from '../src/llm/cost';
@@ -87,7 +90,7 @@ import {
 // 예: pnpm --filter api eval:run -- --docs
 //     pnpm --filter api eval:run -- --stress --docs
 //     pnpm --filter api eval:run -- --injection uniform --skip-none   (이전 균등 0.03 비교, SPEC 7.3)
-//     pnpm --filter api eval:run -- --skip-none --judge on --docs   (판정 신호 모의 비교, SPEC 7.5)
+//     pnpm --filter api eval:run -- --skip-none --confidence A --docs   (비교용 구성, 기본 C, SPEC 7.5)
 //     pnpm --filter api eval:run -- --split holdout --docs   (최종 리포트 전용, SPEC 6.8)
 //     pnpm --filter api eval:run -- --mode real --levels 1 --per-scenario 1 --limit 2 --dry-run
 //     pnpm --filter api eval:run -- --mode real --levels 1,2,3 --sample <표본 매니페스트> --fit-budget --dry-run   (SPEC 6.6 실모델 표본)
@@ -107,8 +110,10 @@ const { values } = parseArgs({
     rate: { type: 'string', default: String(INJECTION_RATE.uniform) },
     stress: { type: 'boolean', default: false },
     'skip-none': { type: 'boolean', default: false },
-    // 회차 불일치 필드 판정 신호 (SPEC 7.5), 모의 전용이고 기본은 끔
-    judge: { type: 'string', default: 'off' },
+    // 신뢰도 구성 A, B, C (SPEC 6.6, 7.5), 기본 C
+    confidence: { type: 'string', default: 'C' },
+    // 이전 옵션, 주면 --confidence 안내 후 중단
+    judge: { type: 'string' },
     'judge-error-rate': { type: 'string', default: '0.1' },
     seed: { type: 'string', default: '42' },
     port: { type: 'string', default: '3103' },
@@ -132,12 +137,13 @@ const LIMIT = values.limit === undefined ? (SMALL_REAL_DEFAULT ? 2 : undefined) 
 const FIT_BUDGET = values['fit-budget'];
 if (FIT_BUDGET && MODE !== 'real') throw new Error('--fit-budget은 실모델 모드 전용');
 if (values.resume !== undefined && MODE !== 'real') throw new Error('--resume은 실모델 모드 전용');
-const JUDGE = z.enum(['on', 'off']).parse(values.judge) === 'on';
-// 실모델 판정은 대형 모델 비용이 실행 전 추정에 없으므로 judge:real로 따로 검증 (SPEC 6.6)
-if (JUDGE && MODE === 'real') throw new Error('--judge on은 모의 모드 전용, 실모델 판정 검증은 judge:real 사용');
+if (values.judge !== undefined) throw new Error('--judge는 없어졌음, --confidence A(판정 끔) 또는 B, C(판정 켬, 기본 C) 사용');
+const PRESET = z.enum(CONFIDENCE_PRESETS).parse(values.confidence.toUpperCase());
+// A는 판정 끔, B와 C는 모의와 실모델 모두 판정 켬
+const JUDGE = PRESET !== 'A';
 const JUDGE_ERROR_RATE = z.coerce.number().min(0).max(1).parse(values['judge-error-rate']);
-// 판정을 켠 실행은 리포트 파일 이름에 -judge를 붙여 끈 실행과 구분
-const JUDGE_SUFFIX = JUDGE ? '-judge' : '';
+// 기본 C는 접미사 없음, 비교용 A와 B는 리포트 파일 이름에 구성 표시
+const PRESET_SUFFIX = PRESET === 'C' ? '' : `-${PRESET.toLowerCase()}`;
 const PORT = Number(values.port);
 const TIMEOUT_MS = Number(values.timeout) * 1000;
 const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
@@ -377,7 +383,7 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   const markdown = analysis === null ? renderMarkdown(report) : `${renderMarkdown(report)}\n${renderAnalysisMarkdown(analysis)}`;
   const dir = join(EVAL_OUT, 'eval');
   await mkdir(dir, { recursive: true });
-  const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${SPLIT}-${run.key}${JUDGE_SUFFIX}`);
+  const base = join(dir, `${report.meta.generatedAt.replace(/[:.]/g, '-')}-${MODE}-${SPLIT}-${run.key}${PRESET_SUFFIX}`);
   const written = [`${base}.json`, `${base}.md`, `${base}.cases.json`];
   await writeFile(`${base}.json`, `${JSON.stringify(report, null, 2)}\n`);
   await writeFile(`${base}.md`, markdown);
@@ -391,7 +397,7 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   if (values.docs) {
     const docsDir = join(REPO_ROOT, DOCS_EVAL_DIR);
     await mkdir(docsDir, { recursive: true });
-    const docsPath = join(docsDir, `${SPLIT === 'holdout' ? 'holdout-' : ''}${MODE}-${run.key}${JUDGE_SUFFIX}.md`);
+    const docsPath = join(docsDir, `${SPLIT === 'holdout' ? 'holdout-' : ''}${MODE}-${run.key}${PRESET_SUFFIX}.md`);
     await writeFile(docsPath, markdown);
     written.push(docsPath);
     console.log(`  커밋용 요약: ${docsPath}`);
@@ -486,6 +492,9 @@ async function main(): Promise<void> {
     let judgeModel: StepModel | undefined;
     let model: ReportMeta['model'];
     let estimateMaxUsd: number | null = null;
+    // 워커와 같은 설정 파일과 구성으로 계산한 설정 버전, 판정 모델은 아래에서 정함
+    const configVersion = confidencePreset(loadConfidenceConfig(env.CONFIDENCE_CONFIG_PATH), PRESET).confidence.version;
+    const confidenceMeta: ConfidenceMeta = { preset: PRESET, configVersion, judge: null };
     if (MODE === 'mock') {
       // 전 단계 PNG 해시로 픽스처 인덱스 작성, 모의 제공자는 해시로 정답을 찾음
       const index: MockFixtureIndex = {};
@@ -496,6 +505,7 @@ async function main(): Promise<void> {
       const mock = new MockLlmProvider({}, NO_INJECTION);
       stepModel = { model: mock.model, promptVersion: mock.promptVersions.extract };
       if (JUDGE) judgeModel = { model: mock.judgeModel, promptVersion: mock.promptVersions.judge };
+      if (judgeModel !== undefined) confidenceMeta.judge = { ...judgeModel };
       model = { id: mock.model, promptVersions: mock.promptVersions };
       const seed = Number(values.seed);
       const profile = z.enum(INJECTION_PROFILES).parse(values.injection);
@@ -512,6 +522,7 @@ async function main(): Promise<void> {
             MOCK_LLM: 'true',
             MOCK_FIXTURES_PATH: FIXTURES_PATH,
             MOCK_ERROR_SEED: String(cfg.seed),
+            CONFIDENCE_PRESET: PRESET,
             JUDGE_ENABLED: String(JUDGE),
             MOCK_JUDGE_ERROR_RATE: String(JUDGE_ERROR_RATE),
             MOCK_INJECTION_PROFILE: runProfile === null || runProfile === 'uniform' ? '' : runProfile,
@@ -530,15 +541,17 @@ async function main(): Promise<void> {
       const store = new PrismaLlmCallStore(ctx.prisma);
       const provider = createClaudeProvider(env, store);
       stepModel = { model: provider.model, promptVersion: provider.promptVersions.extract };
+      if (JUDGE) judgeModel = { model: provider.judgeModel, promptVersion: provider.promptVersions.judge };
+      if (judgeModel !== undefined) confidenceMeta.judge = { ...judgeModel };
       model = { id: provider.model, promptVersions: provider.promptVersions };
       if (previous !== null) {
-        const problems = resumeMismatches(previous.meta, { mode: MODE, dataset: { ...previous.meta.dataset, version: splitManifest.version, split: SPLIT }, model });
+        const problems = resumeMismatches(previous.meta, { mode: MODE, dataset: { ...previous.meta.dataset, version: splitManifest.version, split: SPLIT }, model, confidence: confidenceMeta });
         if (problems.length > 0) throw new Error(`이전 실행과 조건이 달라 이어 실행할 수 없음: ${problems.join(', ')}`);
       }
       // 표본 사용 세트 수에 이어 실행으로 재사용한 세트를 더함
       const previousSets = previous === null ? 0 : new Set(previous.cases.map((c) => c.setId)).size;
       let estimate = await estimateRunCost(provider, store, env, allSets);
-      console.log(`모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}`);
+      console.log(`모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}, ${judgeModel === undefined ? '판정 끔' : `판정 ${judgeModel.model} ${judgeModel.promptVersion}`}`);
       printEstimate(estimate, env);
       if (estimate.estimateTotal > estimate.limit && FIT_BUDGET) {
         // 우선순위 앞에서부터 세트별 기준 추정(전 단계, 필요한 보조 세트 포함)을 더해 한도 안의 가장 긴 앞부분만 남김
@@ -592,7 +605,7 @@ async function main(): Promise<void> {
         name: '실모델',
         profile: null,
         injection: null,
-        childEnv: { MOCK_LLM: 'false', JUDGE_ENABLED: 'false', LLM_MONTHLY_BUDGET_USD: String(roundUsd(estimate.monthSpent + estimate.limit)) },
+        childEnv: { MOCK_LLM: 'false', CONFIDENCE_PRESET: PRESET, JUDGE_ENABLED: String(JUDGE), LLM_MONTHLY_BUDGET_USD: String(roundUsd(estimate.monthSpent + estimate.limit)) },
       }];
     }
 
@@ -609,9 +622,15 @@ async function main(): Promise<void> {
           break;
         }
       }
-      const calls = await ctx.prisma.llmCall.findMany({ where: { createdAt: { gte: runStarted } }, select: { costUsd: true, latencyMs: true } });
+      const calls = await ctx.prisma.llmCall.findMany({ where: { createdAt: { gte: runStarted } }, select: { step: true, costUsd: true, latencyMs: true } });
       const runUsd = roundUsd(calls.reduce((sum, call) => sum + Number(call.costUsd.toString()), 0));
-      console.log(`  이번 실행 실비 ${usd(runUsd)}, 호출 ${calls.length}건`);
+      const byStep = new Map<string, { calls: number; usd: number }>();
+      for (const call of calls) {
+        const entry = byStep.get(call.step) ?? { calls: 0, usd: 0 };
+        byStep.set(call.step, { calls: entry.calls + 1, usd: entry.usd + Number(call.costUsd.toString()) });
+      }
+      const stepText = [...byStep].map(([step, entry]) => `${step} ${entry.calls}건 ${usd(entry.usd)}`).join(', ');
+      console.log(`  이번 실행 실비 ${usd(runUsd)}, 호출 ${calls.length}건${stepText === '' ? '' : ` (${stepText})`}`);
       // 이어 실행이면 이전 claim과 합치고 비용과 호출 수도 더함
       const cases = previous === null ? runCases : mergeCases(previous.cases, runCases);
       const actualUsd = roundUsd(runUsd + (previous?.meta.cost.actualUsd ?? 0));
@@ -626,8 +645,12 @@ async function main(): Promise<void> {
         const skipped = LEVELS.filter((level) => level > aborted.level).map((level) => `L${level}`);
         notes.push(`비용 한도로 L${aborted.level}에서 중단, 분기까지 끝난 claim ${runCases.length}건만 집계${skipped.length > 0 ? `, ${skipped.join(', ')} 미실행` : ''}: ${aborted.reason}`);
       }
-      if (JUDGE) {
+      notes.push(`신뢰도 구성 ${PRESET} (${confidenceMeta.configVersion}, SPEC 7.5).`);
+      if (JUDGE && MODE === 'mock') {
         notes.push(`회차 불일치 필드 판정 신호 켬 (SPEC 7.5). 모의 판정 오답 비율 ${JUDGE_ERROR_RATE}은 가정값이며 신호 효과의 근거가 아닙니다 (SPEC 7.3).`);
+      }
+      if (JUDGE && MODE === 'real' && judgeModel !== undefined) {
+        notes.push(`회차 불일치 필드는 ${judgeModel.model} (${judgeModel.promptVersion})로 판정하며 판정 호출 비용이 실비와 호출 수에 포함됩니다 (SPEC 7.5).`);
       }
       if (run.injection !== null && run.injection !== NO_INJECTION) {
         notes.push('주입 비율은 문서마다 종류별 독립 확률이며, 형식 위반은 한 회차의 두 시도가 모두 실패한 경우만 주입으로 셉니다.');
@@ -657,6 +680,7 @@ async function main(): Promise<void> {
         model,
         rules: { claimDeadlineYears: env.RULE_CLAIM_DEADLINE_YEARS, autoApproveLimit: env.RULE_AUTO_APPROVE_LIMIT_KRW },
         confidenceThreshold: await confidenceThreshold(ctx, env),
+        confidence: confidenceMeta,
         cost: { estimateMaxUsd, actualUsd, llmCalls },
         notes,
       };

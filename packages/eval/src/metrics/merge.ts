@@ -1,4 +1,4 @@
-import type { ReportMeta } from './report.js';
+import { describeConfidence, type ReportMeta } from './report.js';
 import type { EvalCase } from './types.js';
 
 // 이어 실행 병합 (SPEC 6.6), 이전 실행의 claim 원자료와 새 claim을 하나로 합침
@@ -33,8 +33,8 @@ export function completedSets(previous: readonly EvalCase[], levels: readonly nu
 
 // 두 실행이 같은 조건인지, 다르면 그 차이 목록
 export function resumeMismatches(
-  previous: Pick<ReportMeta, 'mode' | 'dataset' | 'model'>,
-  current: Pick<ReportMeta, 'mode' | 'dataset' | 'model'>,
+  previous: Pick<ReportMeta, 'mode' | 'dataset' | 'model' | 'confidence'>,
+  current: Pick<ReportMeta, 'mode' | 'dataset' | 'model' | 'confidence'>,
 ): string[] {
   const checks: [string, unknown, unknown][] = [
     ['모드', previous.mode, current.mode],
@@ -43,6 +43,8 @@ export function resumeMismatches(
     ['모델 ID', previous.model.id, current.model.id],
     ['분류 프롬프트', previous.model.promptVersions.classify, current.model.promptVersions.classify],
     ['추출 프롬프트', previous.model.promptVersions.extract, current.model.promptVersions.extract],
+    // 판정 끔 실행과 판정 켬 실행, 다른 구성의 claim을 섞지 않음
+    ['신뢰도 구성', describeConfidence(previous.confidence), describeConfidence(current.confidence)],
   ];
   return checks.filter(([, a, b]) => a !== b).map(([name, a, b]) => `${name} ${String(a)} != ${String(b)}`);
 }

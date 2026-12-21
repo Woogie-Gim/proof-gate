@@ -26,6 +26,8 @@ export interface ReportMeta {
   model: { id: string; promptVersions: { classify: string; extract: string } };
   rules: { claimDeadlineYears: number; autoApproveLimit: number };
   confidenceThreshold: number;
+  // 신뢰도 구성과 판정 모델, 2026-12-21 이전 리포트에는 없음 (SPEC 6.6, 7.5)
+  confidence?: ConfidenceMeta;
   cost: { estimateMaxUsd: number | null; actualUsd: number; llmCalls: number };
   notes: string[];
   // 저장된 claim 원자료로 현재 지표 정의에 맞춰 다시 계산한 시각 (SPEC 6.6 재집계)
@@ -36,6 +38,20 @@ export interface ReportMeta {
   latency?: { callAvgMs: number; callP95Ms: number; callMaxMs: number; claimAvgMs: number; claimMaxMs: number };
   // 실모델 단위 비용
   unitCost?: { perDocumentUsd: number; perClaimUsd: number };
+}
+
+export interface ConfidenceMeta {
+  preset: string;
+  configVersion: string;
+  // 판정을 쓰지 않는 구성이면 null
+  judge: { model: string; promptVersion: string } | null;
+}
+
+// 구성 표시, 기록이 없는 이전 리포트는 판정 끔
+export function describeConfidence(confidence: ConfidenceMeta | undefined): string {
+  if (confidence === undefined) return '기록 없음 (2026-12-21 이전 실행, 판정 끔)';
+  const judge = confidence.judge === null ? '판정 끔' : `판정 ${confidence.judge.model} ${confidence.judge.promptVersion}`;
+  return `${confidence.preset} (${confidence.configVersion}), ${judge}`;
 }
 
 export interface EvalReport {
@@ -86,6 +102,7 @@ function metaSection(meta: ReportMeta): string {
     ['프롬프트 버전', `분류 ${meta.model.promptVersions.classify}, 추출 ${meta.model.promptVersions.extract}`],
     ['규칙 설정', `청구 기한 ${meta.rules.claimDeadlineYears}년, 자동 승인 한도 ${meta.rules.autoApproveLimit.toLocaleString('en-US')}원`],
     ['신뢰도 임계값', String(meta.confidenceThreshold)],
+    ['신뢰도 구성', describeConfidence(meta.confidence)],
     ['비용', `실비 ${usd(meta.cost.actualUsd)}, 모델 호출 ${meta.cost.llmCalls}건, 예상 최대 ${meta.cost.estimateMaxUsd === null ? '해당 없음' : usd(meta.cost.estimateMaxUsd)}`],
     ...(meta.unitCost === undefined ? [] : [['단위 비용', `문서당 ${usd(meta.unitCost.perDocumentUsd)}, claim당 ${usd(meta.unitCost.perClaimUsd)}`]]),
     ...(meta.latency === undefined

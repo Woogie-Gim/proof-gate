@@ -58,4 +58,13 @@ describe('resumeMismatches', () => {
     const other = { ...meta, dataset: { ...meta.dataset, split: 'holdout' as const }, model: { id: 'claude-sonnet-5-5', promptVersions: { classify: 'classify-v1', extract: 'extract-v2' } } };
     expect(resumeMismatches(meta, other)).toEqual(['분할 dev != holdout', '모델 ID claude-haiku-5-5 != claude-sonnet-5-5', '추출 프롬프트 extract-v1 != extract-v2']);
   });
+
+  it('신뢰도 구성이 다르거나 이전 실행에 구성 기록이 없으면(판정 끔) 차이를 낸다', () => {
+    const c = { preset: 'C', configVersion: 'confidence-v2', judge: { model: 'claude-opus-5-5', promptVersion: 'judge-v1' } };
+    const withC = { ...meta, confidence: c };
+    expect(resumeMismatches(withC, withC)).toEqual([]);
+    expect(resumeMismatches(meta, withC)).toEqual(['신뢰도 구성 기록 없음 (2026-12-21 이전 실행, 판정 끔) != C (confidence-v2), 판정 claude-opus-5-5 judge-v1']);
+    expect(resumeMismatches(withC, { ...meta, confidence: { ...c, judge: { ...c.judge, model: 'claude-sonnet-5-5' } } })).toHaveLength(1);
+    expect(resumeMismatches(withC, { ...meta, confidence: { preset: 'A', configVersion: 'confidence-v2-A', judge: null } })).toEqual(['신뢰도 구성 C (confidence-v2), 판정 claude-opus-5-5 judge-v1 != A (confidence-v2-A), 판정 끔']);
+  });
 });
