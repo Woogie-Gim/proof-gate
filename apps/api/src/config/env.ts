@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CONFIDENCE_PRESETS, DEFAULT_CONFIDENCE_PRESET } from '../confidence/confidence-presets';
 
 // 0 이상 1 이하 비율
 const rateSchema = z.coerce.number().min(0).max(1).default(0);
@@ -26,6 +27,8 @@ export const envSchema = z.object({
   QUALITY_CONFIG_PATH: z.string().min(1).default('config/quality.json'),
   // 연속 신뢰도 결합 가중치, 상한, 형식 검사 설정 파일(apps/api 기준), SPEC 7.5
   CONFIDENCE_CONFIG_PATH: z.string().min(1).default('config/confidence.json'),
+  // 신뢰도 구성, C 판정+품질+형식이 기본이고 A, B는 비교용 (SPEC 7.5)
+  CONFIDENCE_PRESET: z.enum(CONFIDENCE_PRESETS).default(DEFAULT_CONFIDENCE_PRESET),
   LLM_MODEL_SMALL: z.string().optional().transform((value) => value || undefined),
   LLM_MODEL_LARGE: z.string().optional().transform((value) => value || undefined),
   // 모델 입력 이미지 긴 변 상한(px), 바꾸면 프롬프트 버전을 올림 (SPEC 7.2)

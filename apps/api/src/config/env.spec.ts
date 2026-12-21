@@ -45,6 +45,18 @@ describe('createS3Client', () => {
   });
 });
 
+describe('validateEnv 신뢰도 구성', () => {
+  it('기본 구성은 C이고 임계값 기본 0.8', () => {
+    expect(validateEnv(base)).toMatchObject({ CONFIDENCE_PRESET: 'C', CONFIDENCE_THRESHOLD_DEFAULT: 0.8 });
+  });
+
+  it('A, B는 받고 다른 값이면 기동 중단, 임계값은 환경변수로 덮어씀', () => {
+    expect(validateEnv({ ...base, CONFIDENCE_PRESET: 'A', CONFIDENCE_THRESHOLD_DEFAULT: '0.75' })).toMatchObject({ CONFIDENCE_PRESET: 'A', CONFIDENCE_THRESHOLD_DEFAULT: 0.75 });
+    expect(validateEnv({ ...base, CONFIDENCE_PRESET: 'B' }).CONFIDENCE_PRESET).toBe('B');
+    expect(() => validateEnv({ ...base, CONFIDENCE_PRESET: 'D' })).toThrow('CONFIDENCE_PRESET');
+  });
+});
+
 describe('validateEnv 판정 설정', () => {
   it('판정은 기본으로 켜고 채택 신뢰도 0.9, 모의 오답 비율 0.1, 주입 프로필은 없음', () => {
     const env = validateEnv(base);

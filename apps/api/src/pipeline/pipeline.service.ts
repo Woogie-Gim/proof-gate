@@ -14,7 +14,7 @@ import { AuditService } from '../audit/audit.service';
 import type { Env } from '../config/env';
 import { computeConfidence } from '../confidence/field-confidence';
 import { capsNotBelow, type ConfidenceConfig } from '../confidence/confidence-config';
-import { CONFIDENCE_CONFIG } from '../confidence/confidence.module';
+import { CONFIDENCE_CONFIG, CONFIDENCE_PRESET_JUDGE } from '../confidence/confidence.module';
 import { type QualityInput, qualityInputOf, type ResolvedContinuous, resolveContinuous } from '../confidence/continuous-confidence';
 import { type FieldJudgment, type JudgeSettings, selectJudgeTargets } from '../confidence/judge-signal';
 import { sniffMimeType } from '../documents/mime';
@@ -140,6 +140,7 @@ export class PipelineService {
     @Inject(LLM_PROVIDER) private readonly llm: LlmProvider,
     @Inject(QUALITY_CONFIG) private readonly quality: QualityConfig,
     @Inject(CONFIDENCE_CONFIG) private readonly confidence: ConfidenceConfig,
+    @Inject(CONFIDENCE_PRESET_JUDGE) private readonly presetJudge: boolean,
   ) {}
 
   async handle(step: PipelineStepName, documentId: string): Promise<void> {
@@ -419,9 +420,10 @@ export class PipelineService {
     return { model: this.llm.judgeModel, promptVersion: this.llm.promptVersions.judge, upstreamKey };
   }
 
+  // 판정은 JUDGE_ENABLED와 신뢰도 구성(A는 끔)이 모두 켜졌을 때만 (SPEC 7.5)
   private judgeSettings(): JudgeSettings {
     return {
-      enabled: this.config.get('JUDGE_ENABLED', { infer: true }),
+      enabled: this.config.get('JUDGE_ENABLED', { infer: true }) && this.presetJudge,
       adoptedConfidence: this.config.get('JUDGE_ADOPTED_CONFIDENCE', { infer: true }),
     };
   }

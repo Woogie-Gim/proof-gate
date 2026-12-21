@@ -29,6 +29,7 @@ import { documentSchemas, type DocumentType, documentTypeSchema, type ExtractedD
 import sharp from 'sharp';
 import { z } from 'zod';
 import { type ConfidenceConfig, fieldGroupOf, loadConfidenceConfig } from '../src/confidence/confidence-config';
+import { type ConfidencePreset, confidencePreset } from '../src/confidence/confidence-presets';
 import type { QualityInput } from '../src/confidence/continuous-confidence';
 import { findFormatViolations } from '../src/confidence/format-check';
 import { type FieldJudgment, selectJudgeTargets } from '../src/confidence/judge-signal';
@@ -113,20 +114,23 @@ function uploadOrder(labels: readonly ClaimSetLabel[]): Map<string, number> {
 }
 
 function signalConfigs(confidence: ConfidenceConfig): SignalConfig[] {
-  const zero = { name: 0, items: 0, account: 0, numeric: 0 };
   const one = { name: 1, items: 1, account: 1, numeric: 1 };
-  const legacy: ConfidenceConfig = { ...confidence, qualityWeights: { agree: zero, adopted: zero }, poorAdoptedCap: one, documentQualityWeight: 0, formats: [] };
   const scale = (factor: number): ConfidenceConfig['qualityWeights'] => {
-    const scaled = (weights: typeof zero) => Object.fromEntries(Object.entries(weights).map(([key, w]) => [key, Math.min(1, w * factor)])) as typeof zero;
+    const scaled = (weights: typeof one) => Object.fromEntries(Object.entries(weights).map(([key, w]) => [key, Math.min(1, w * factor)])) as typeof one;
     return { agree: scaled(confidence.qualityWeights.agree), adopted: scaled(confidence.qualityWeights.adopted) };
   };
-  const judgeOff = { enabled: false, adoptedConfidence: 0.9 };
+  // A, B, C는 파이프라인과 같은 프리셋 (SPEC 7.5)
+  const preset = (key: ConfidencePreset) => {
+    const { confidence: presetConfidence, judgeEnabled } = confidencePreset(confidence, key);
+    return { judge: { enabled: judgeEnabled, adoptedConfidence: 0.9 }, confidence: presetConfidence };
+  };
   const judgeOn = { enabled: true, adoptedConfidence: 0.9 };
+  const b = preset('B');
   return [
-    { key: 'A', label: 'A 2회 비교만', judge: judgeOff, confidence: legacy },
-    { key: 'B', label: 'B 판정 추가', judge: judgeOn, confidence: legacy },
-    { key: 'B+F', label: 'B + 형식 검사', judge: judgeOn, confidence: { ...legacy, formats: confidence.formats } },
-    { key: 'C', label: 'C 판정+품질+형식', judge: judgeOn, confidence },
+    { key: 'A', label: 'A 2회 비교만', ...preset('A') },
+    { key: 'B', label: 'B 판정 추가', ...b },
+    { key: 'B+F', label: 'B + 형식 검사', judge: b.judge, confidence: { ...b.confidence, formats: confidence.formats } },
+    { key: 'C', label: 'C 판정+품질+형식', ...preset('C') },
     { key: 'C-strict', label: 'C 엄격 (불량 일치 이름 상한 0.7)', judge: judgeOn, confidence: { ...confidence, poorAgreeCap: { ...one, name: 0.7 } } },
     { key: 'C-half', label: 'C 가중치 절반', judge: judgeOn, confidence: { ...confidence, qualityWeights: scale(0.5) } },
     { key: 'C-double', label: 'C 가중치 2배', judge: judgeOn, confidence: { ...confidence, qualityWeights: scale(2) } },
