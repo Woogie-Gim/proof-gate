@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { RULE_IDS, scenarioSchema } from '../label-schema.js';
 import { deriveSeed } from '../random.js';
-import { assertTuningInput } from './guard.js';
-import type { SplitManifest } from './manifest.js';
+import { assertTuningInput, HoldoutAccessError } from './guard.js';
+import { DatasetVersionError, type SplitManifest } from './manifest.js';
+import type { SplitName } from './split.js';
 
 // 실모델 기준선용 개발용 층화 표본 (SPEC 6.6), 분할 매니페스트만의 순수 함수
 // 목록은 우선순위 순서라 바퀴마다 규칙 세트가 먼저 들어감
@@ -34,6 +35,15 @@ export type SampleManifest = z.infer<typeof sampleManifestSchema>;
 type SampleSet = z.infer<typeof sampleSetSchema>;
 
 export class SampleConstraintError extends Error {}
+
+// eval:run 표본 실행 조건: 개발용 분할에서만, 현재 분할과 같은 평가셋 버전, 모든 세트가 개발용 (SPEC 6.6, 6.8)
+export function assertSampleForRun(sample: Pick<SampleManifest, 'name' | 'datasetVersion' | 'sets'>, manifest: SplitManifest, split: SplitName): void {
+  if (split !== 'dev') throw new HoldoutAccessError('--sample은 개발용 분할 전용, --split holdout과 함께 쓸 수 없음');
+  if (sample.datasetVersion !== manifest.version) {
+    throw new DatasetVersionError(`표본 ${sample.name}의 평가셋 버전 ${sample.datasetVersion}이 현재 분할 ${manifest.version}과 다름`);
+  }
+  assertTuningInput(sample.sets, manifest);
+}
 
 export function sampleName(datasetVersion: string, size: number): string {
   return `${datasetVersion}-real-baseline-n${size}`;

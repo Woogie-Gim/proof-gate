@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { RULE_IDS } from '../label-schema.js';
 import { generateDataset } from '../generate.js';
 import { HoldoutAccessError, assertTuningInput } from './guard.js';
-import { buildSplitManifest } from './manifest.js';
-import { SampleConstraintError, sampleManifestSchema, stratifiedSample } from './sample.js';
+import { buildSplitManifest, DatasetVersionError, splitManifestSchema } from './manifest.js';
+import { assertSampleForRun, SampleConstraintError, sampleManifestSchema, stratifiedSample } from './sample.js';
 
 const SAMPLES_DIR = join(__dirname, '..', '..', 'datasets', 'samples');
 
@@ -63,5 +63,30 @@ describe('stratifiedSample', () => {
     const path = join(SAMPLES_DIR, `${sample.name}.json`);
     expect(existsSync(path), `${path} 없음: pnpm --filter eval sample -- --seed 42 실행 후 커밋`).toBe(true);
     expect(sampleManifestSchema.parse(JSON.parse(readFileSync(path, 'utf8')))).toEqual(sample);
+  });
+});
+
+describe('assertSampleForRun (eval:run --sample)', () => {
+  const manifest = splitManifestSchema.parse(JSON.parse(readFileSync(join(__dirname, '..', '..', 'datasets', 'seed42-n240-4b91f2e3.json'), 'utf8')));
+  const sample = sampleManifestSchema.parse(JSON.parse(readFileSync(join(SAMPLES_DIR, 'seed42-n240-4b91f2e3-real-baseline-n50.json'), 'utf8')));
+  const holdout = manifest.sets.filter((set) => set.split === 'holdout');
+
+  it('커밋된 표본은 개발용 분할에서 통과', () => {
+    expect(() => assertSampleForRun(sample, manifest, 'dev')).not.toThrow();
+  });
+
+  it('--split holdout과 함께 쓰면 거부', () => {
+    expect(() => assertSampleForRun(sample, manifest, 'holdout')).toThrow(HoldoutAccessError);
+  });
+
+  it('홀드아웃 세트가 하나라도 섞인 표본은 어느 세트든 거부', () => {
+    expect(holdout).toHaveLength(72);
+    for (const set of holdout) {
+      expect(() => assertSampleForRun({ ...sample, sets: [...sample.sets, { ...set, duplicateOf: null, variant: null }] }, manifest, 'dev')).toThrow(HoldoutAccessError);
+    }
+  });
+
+  it('평가셋 버전이 다르면 거부', () => {
+    expect(() => assertSampleForRun({ ...sample, datasetVersion: 'seed42-n240-00000000' }, manifest, 'dev')).toThrow(DatasetVersionError);
   });
 });

@@ -7,7 +7,7 @@ import {
   analyzeRealRun,
   assertInSplit,
   completedSets,
-  assertTuningInput,
+  assertSampleForRun,
   buildReport,
   type ClaimSetLabel,
   claimSetLabelSchema,
@@ -196,14 +196,10 @@ async function loadSplitManifest(manifest: DatasetManifest): Promise<SplitManife
 // 표본 매니페스트를 읽고 현재 분할과 같은 평가셋 버전인지, 모두 개발용인지 확인 (SPEC 6.6)
 async function loadSample(splitManifest: SplitManifest): Promise<SampleManifest | null> {
   if (values.sample === undefined) return null;
-  if (SPLIT !== 'dev') throw new Error('--sample은 개발용 분할 전용, --split holdout과 함께 쓸 수 없음');
   const path = [values.sample, join(REPO_ROOT, values.sample)].find((candidate) => existsSync(candidate));
   if (path === undefined) throw new Error(`표본 매니페스트 없음: ${values.sample}`);
   const sample = sampleManifestSchema.parse(JSON.parse(await readFile(path, 'utf8')));
-  if (sample.datasetVersion !== splitManifest.version) {
-    throw new DatasetVersionError(`표본 ${sample.name}의 평가셋 버전 ${sample.datasetVersion}이 현재 분할 ${splitManifest.version}과 다름`);
-  }
-  assertTuningInput(sample.sets, splitManifest);
+  assertSampleForRun(sample, splitManifest, SPLIT);
   return sample;
 }
 
