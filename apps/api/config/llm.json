@@ -23,6 +23,10 @@
     "extract": { "maxTokens": 4096, "estimateOutputTokens": 200, "effort": "low" },
     "judge": { "maxTokens": 2048, "estimateOutputTokens": 150, "effort": "low" }
   },
+  "judgeEstimate": {
+    "fieldsPerDocument": { "1": 0.020, "2": 0.036, "3": 0.163 },
+    "basis": "실모델 개발용 50세트 회차 불일치 필드 L1 4/196, L2 7/196, L3 32/196 (SPEC 6.7, 7.4)"
+  },
   "outputCalibration": "estimateOutputTokens = ceil50(p95 x 1.5), llm_calls 2026-12 claude-haiku-5-5 388건 (SPEC 7.4), judge는 claude-opus-5-5 판정 39건 p95 77로 같은 규칙 (SPEC 7.4)",
   "pricingSource": "https://platform.claude.com/docs/en/about-claude/pricing",
   "pricingCheckedAt": "2026-12-18"

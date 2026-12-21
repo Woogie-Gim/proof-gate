@@ -56,6 +56,7 @@ import {
   planInjections,
 } from '../src/llm/error-injection';
 import { PrismaLlmCallStore } from '../src/llm/llm-call-ledger';
+import { loadLlmConfig } from '../src/llm/llm-config';
 import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
 import { MockLlmProvider } from '../src/llm/mock-llm.provider';
 import type { StepModel } from '../src/pipeline/content-key';
@@ -550,7 +551,9 @@ async function main(): Promise<void> {
       }
       // 표본 사용 세트 수에 이어 실행으로 재사용한 세트를 더함
       const previousSets = previous === null ? 0 : new Set(previous.cases.map((c) => c.setId)).size;
-      let estimate = await estimateRunCost(provider, store, env, allSets);
+      // 판정 구성이면 단계별 문서당 불일치 필드 수로 판정 비용 추정 (SPEC 7.4)
+      const judgeEstimate = JUDGE ? loadLlmConfig(env.LLM_CONFIG_PATH).judgeEstimate : null;
+      let estimate = await estimateRunCost(provider, store, env, allSets, judgeEstimate);
       console.log(`모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}, ${judgeModel === undefined ? '판정 끔' : `판정 ${judgeModel.model} ${judgeModel.promptVersion}`}`);
       printEstimate(estimate, env);
       if (estimate.estimateTotal > estimate.limit && FIT_BUDGET) {
@@ -584,7 +587,7 @@ async function main(): Promise<void> {
         ({ labels, auxiliary } = withAuxiliary(kept, inSplit));
         setsByLevel = await loadLevels(labels);
         allSets = [...setsByLevel.values()].flat();
-        estimate = await estimateRunCost(provider, store, env, allSets);
+        estimate = await estimateRunCost(provider, store, env, allSets, judgeEstimate);
         printEstimate(estimate, env);
         if (sample !== null) sampleMeta = { name: sample.name, total: sample.sets.length, used: kept.length + previousSets, excluded };
       } else if (sample !== null) {

@@ -22,11 +22,18 @@ const requestSchema = z
   })
   .refine((request) => request.estimateOutputTokens <= request.maxTokens, { message: 'estimateOutputTokens는 maxTokens 이하' });
 
+// 실행 전 판정 비용 추정용 단계별 문서당 회차 불일치 필드 수 (SPEC 7.4)
+const judgeEstimateSchema = z.object({
+  fieldsPerDocument: z.object({ '1': z.number().nonnegative(), '2': z.number().nonnegative(), '3': z.number().nonnegative() }),
+  basis: z.string().optional(),
+});
+
 // apps/api/config/llm.json 형식, 모델 ID와 단가는 코드가 아니라 이 파일에서 관리
 export const llmConfigFileSchema = z.object({
   models: z.object({ small: z.string().min(1), large: z.string().min(1) }),
   pricing: z.record(z.string(), modelPricingSchema),
   requests: z.object({ classify: requestSchema, extract: requestSchema, judge: requestSchema }),
+  judgeEstimate: judgeEstimateSchema,
   // 보정값의 근거 메모
   outputCalibration: z.string().optional(),
   pricingSource: z.url(),
@@ -35,6 +42,7 @@ export const llmConfigFileSchema = z.object({
 
 export type ModelPricing = z.infer<typeof modelPricingSchema>;
 export type LlmRequestConfig = z.infer<typeof requestSchema>;
+export type JudgeEstimateConfig = z.infer<typeof judgeEstimateSchema>;
 export type ModelTier = 'small' | 'large';
 
 export interface ResolvedModel {
@@ -45,6 +53,7 @@ export interface ResolvedModel {
 export interface LlmConfig {
   models: Record<ModelTier, ResolvedModel>;
   requests: { classify: LlmRequestConfig; extract: LlmRequestConfig; judge: LlmRequestConfig };
+  judgeEstimate: JudgeEstimateConfig;
 }
 
 export interface ModelOverrides {
@@ -62,7 +71,7 @@ export function resolveLlmConfig(file: z.infer<typeof llmConfigFileSchema>, over
     }
     return { id, pricing };
   };
-  return { models: { small: pick('small'), large: pick('large') }, requests: file.requests };
+  return { models: { small: pick('small'), large: pick('large') }, requests: file.requests, judgeEstimate: file.judgeEstimate };
 }
 
 // 설정 파일 경로는 apps/api 기준 상대 경로 또는 절대 경로

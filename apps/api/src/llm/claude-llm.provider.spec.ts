@@ -24,6 +24,7 @@ const CONFIG: LlmConfig = {
     extract: { maxTokens: 4096, estimateOutputTokens: 200, effort: 'low' },
     judge: { maxTokens: 2048, estimateOutputTokens: 2048, effort: 'low' },
   },
+  judgeEstimate: { fieldsPerDocument: { '1': 0.02, '2': 0.036, '3': 0.163 } },
 };
 
 const BANK_COPY = { type: 'BANK_COPY', accountHolder: '임연아', maskedAccountNumber: '648-****-***661' };

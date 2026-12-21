@@ -3,14 +3,19 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { type ClaimSetLabel, claimSetLabelSchema } from '@proofgate/eval';
+import type { DocumentType } from '@proofgate/schema';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Queue } from 'bullmq';
 import { z } from 'zod';
 import type { Env } from '../src/config/env';
 import { PrismaClient } from '../src/generated/prisma/client';
+import { CORE_FIELDS } from '../src/confidence/field-confidence';
+import type { CallCostEstimate } from '../src/llm/claude-llm.provider';
 import type { createClaudeProvider } from '../src/llm/claude-provider.factory';
 import { roundUsd } from '../src/llm/cost';
 import type { LlmCallStore } from '../src/llm/llm-call-ledger';
+import type { JudgeEstimateConfig } from '../src/llm/llm-config';
+import { costliestField, type DocumentEstimate, documentEstimate, ESTIMATE_STEPS, type EstimateStep, judgeFieldsPerDocument, sumSteps, totalOf } from '../src/llm/run-estimate';
 import { contentKey, type StepModel } from '../src/pipeline/content-key';
 import { resolveExtraction } from '../src/confidence/judge-signal';
 import { extractResultSchema, judgeResultSchema } from '../src/pipeline/pipeline.service';
@@ -230,68 +235,96 @@ export async function adoptedExtract(ctx: FlowContext, fileHash: string, model: 
   return { ...extract, fields: resolved.fields, judgments };
 }
 
-// 문서 1건 호출 수: 기준은 분류 1회와 추출 2회차 각 1시도, 최악은 형식 재시도로 두 배 (API 오류 재시도는 응답이 없어 비용 0)
-export const BASE_CALLS_PER_DOC = { classify: 1, extract: 2 };
-export const MAX_CALLS_PER_DOC = { classify: 2, extract: 4 };
-
 export interface RunEstimate {
-  // cost는 기준 추정(보정 출력 토큰, 1시도), maxCost는 최악 추정(max_tokens 전부, 모든 시도 재시도)
-  rows: { doc: string; level: string; cost: number; maxCost: number }[];
+  // cost는 기준 추정(보정 출력 토큰, 1시도), maxCost는 최악 추정(max_tokens 전부, 재시도 포함), 단계별 값은 steps
+  rows: { doc: string; level: string; cost: number; maxCost: number; steps: DocumentEstimate }[];
+  byStep: DocumentEstimate;
   estimateTotal: number;
   worstTotal: number;
   monthSpent: number;
   limit: number;
+  // 문서 유형별 판정 비용 계산에 쓴 필드, 판정을 쓰지 않으면 비어 있음
+  judgeFieldOf: Partial<Record<DocumentType, string>>;
 }
 
 export function usd(value: number): string {
   return `$${roundUsd(value).toFixed(6)}`;
 }
 
-// 실행 전 기준 추정과 최악 추정, 이번 실행 허용 한도 (SPEC 7.4 보정, 6.6)
+// 실행 전 기준 추정과 최악 추정, 이번 실행 허용 한도 (SPEC 7.4 보정과 판정 추정, 6.6)
+// judgeEstimate가 null이면 판정 비용 0
 export async function estimateRunCost(
   provider: ReturnType<typeof createClaudeProvider>,
   store: LlmCallStore,
   env: Env,
   sets: readonly SetInput[],
+  judgeEstimate: JudgeEstimateConfig | null,
 ): Promise<RunEstimate> {
   const rows: RunEstimate['rows'] = [];
+  const judgeFieldOf: RunEstimate['judgeFieldOf'] = {};
   for (const set of sets) {
+    const judgeFields = judgeFieldsPerDocument(judgeEstimate, set.level);
     for (const file of set.files) {
       const input = { fileHash: file.fileHash, bytes: file.bytes, mimeType: 'image/png' };
+      const type = file.fields.type;
       const classify = await provider.estimateCallCostUsd(input, 'CLASSIFY');
-      const extract = await provider.estimateCallCostUsd(input, 'EXTRACT', file.fields.type);
-      rows.push({
-        doc: file.docId,
-        level: `L${set.level}`,
-        cost: classify.calibrated * BASE_CALLS_PER_DOC.classify + extract.calibrated * BASE_CALLS_PER_DOC.extract,
-        maxCost: classify.worst * MAX_CALLS_PER_DOC.classify + extract.worst * MAX_CALLS_PER_DOC.extract,
-      });
+      const extract = await provider.estimateCallCostUsd(input, 'EXTRACT', type);
+      let judge: CallCostEstimate | null = null;
+      if (judgeFields > 0) {
+        // 가장 비싼 필드는 요청 텍스트로 정해지므로 유형마다 한 번만 전 필드를 계산
+        const field = judgeFieldOf[type];
+        if (field === undefined) {
+          const costs = await Promise.all(CORE_FIELDS[type].map(async (name) => ({ field: name, cost: await provider.estimateJudgeCostUsd(input, type, name) })));
+          const costliest = costliestField(costs);
+          judgeFieldOf[type] = costliest.field;
+          judge = costliest.cost;
+        } else {
+          judge = await provider.estimateJudgeCostUsd(input, type, field);
+        }
+      }
+      const steps = documentEstimate(classify, extract, judge, judgeFields);
+      rows.push({ doc: file.docId, level: `L${set.level}`, ...totalOf(steps), steps });
     }
   }
-  const estimateTotal = roundUsd(rows.reduce((sum, row) => sum + row.cost, 0));
-  const worstTotal = roundUsd(rows.reduce((sum, row) => sum + row.maxCost, 0));
+  const byStep = sumSteps(rows.map((row) => row.steps));
+  const total = totalOf(byStep);
   const monthSpent = await store.monthToDateCostUsd(new Date());
   const limit = roundUsd(Math.min(env.EVAL_RUN_BUDGET_USD, env.LLM_MONTHLY_BUDGET_USD - monthSpent));
-  return { rows, estimateTotal, worstTotal, monthSpent, limit };
+  return { rows, byStep, estimateTotal: roundUsd(total.cost), worstTotal: roundUsd(total.maxCost), monthSpent, limit, judgeFieldOf };
 }
 
 const ESTIMATE_ROW_LIMIT = 40;
 
+const STEP_LABEL: Record<EstimateStep, string> = { classify: '분류', extract: '추출', judge: '판정' };
+
+// 단계별 기준 추정 열, 최악은 합계 열에만
+function stepColumns(steps: DocumentEstimate): Record<string, string> {
+  return Object.fromEntries(ESTIMATE_STEPS.map((step) => [STEP_LABEL[step], usd(steps[step].cost)]));
+}
+
 export function printEstimate(estimate: RunEstimate, env: Env): void {
   if (estimate.rows.length <= ESTIMATE_ROW_LIMIT) {
-    console.table(estimate.rows.map((row) => ({ ...row, cost: usd(row.cost), maxCost: usd(row.maxCost) })));
+    console.table(estimate.rows.map((row) => ({ doc: row.doc, level: row.level, ...stepColumns(row.steps), cost: usd(row.cost), maxCost: usd(row.maxCost) })));
   } else {
     // 문서가 많으면 단계별 합계만
-    const byLevel = new Map<string, { 문서: number; cost: number; maxCost: number }>();
-    for (const row of estimate.rows) {
-      const entry = byLevel.get(row.level) ?? { 문서: 0, cost: 0, maxCost: 0 };
-      byLevel.set(row.level, { 문서: entry.문서 + 1, cost: entry.cost + row.cost, maxCost: entry.maxCost + row.maxCost });
-    }
-    console.table(Object.fromEntries([...byLevel].map(([level, entry]) => [level, { 문서: entry.문서, cost: usd(entry.cost), maxCost: usd(entry.maxCost) }])));
+    const byLevel = new Map<string, RunEstimate['rows']>();
+    for (const row of estimate.rows) byLevel.set(row.level, [...(byLevel.get(row.level) ?? []), row]);
+    console.table(Object.fromEntries([...byLevel].map(([level, rows]) => {
+      const steps = sumSteps(rows.map((row) => row.steps));
+      const total = totalOf(steps);
+      return [level, { 문서: rows.length, ...stepColumns(steps), cost: usd(total.cost), maxCost: usd(total.maxCost) }];
+    })));
   }
+  const judgeFields = Object.entries(estimate.judgeFieldOf).map(([type, field]) => `${type} ${field}`).join(', ');
   console.table([
-    { 항목: '기준 추정 (보정 출력 토큰, 1시도)', 값: usd(estimate.estimateTotal) },
-    { 항목: '최악 추정 (max_tokens, 재시도)', 값: usd(estimate.worstTotal) },
+    ...ESTIMATE_STEPS.map((step) => ({
+      항목: `${STEP_LABEL[step]}${step === 'judge' && judgeFields !== '' ? ` (필드 기준: ${judgeFields})` : ''}`,
+      기준: usd(estimate.byStep[step].cost),
+      최악: usd(estimate.byStep[step].maxCost),
+    })),
+    { 항목: '합계', 기준: usd(estimate.estimateTotal), 최악: usd(estimate.worstTotal) },
+  ]);
+  console.table([
     { 항목: '이번 실행 상한 EVAL_RUN_BUDGET_USD', 값: usd(env.EVAL_RUN_BUDGET_USD) },
     { 항목: '이번 달 누적 (llm_calls)', 값: usd(estimate.monthSpent) },
     { 항목: '월 상한 LLM_MONTHLY_BUDGET_USD', 값: usd(env.LLM_MONTHLY_BUDGET_USD) },

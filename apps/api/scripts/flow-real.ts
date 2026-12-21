@@ -90,7 +90,7 @@ async function main(): Promise<void> {
     const store = new PrismaLlmCallStore(prisma);
     const provider = createClaudeProvider(env, store);
 
-    const estimate = await estimateRunCost(provider, store, env, sets);
+    const estimate = await estimateRunCost(provider, store, env, sets, null);
     const { estimateTotal, monthSpent, limit } = estimate;
 
     console.log(`\n모델 ${provider.model}, 프롬프트 ${provider.promptVersions.classify} / ${provider.promptVersions.extract}`);

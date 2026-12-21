@@ -22,6 +22,13 @@ describe('loadLlmConfig', () => {
     expect(loadLlmConfig(CONFIG_PATH, { small: '' }).models.small.id).toBe(base.models.small.id);
   });
 
+  it('판정 비용 추정용 단계별 문서당 불일치 필드 수는 L1 < L2 < L3 (SPEC 7.4)', () => {
+    const { fieldsPerDocument } = loadLlmConfig(CONFIG_PATH).judgeEstimate;
+    expect(fieldsPerDocument).toEqual({ '1': 0.02, '2': 0.036, '3': 0.163 });
+    expect(fieldsPerDocument['1']).toBeLessThan(fieldsPerDocument['2']);
+    expect(fieldsPerDocument['2']).toBeLessThan(fieldsPerDocument['3']);
+  });
+
   it('단가가 없는 모델을 고르면 기동을 막는다', () => {
     expect(() => loadLlmConfig(CONFIG_PATH, { large: 'claude-unknown-1' })).toThrow('모델 단가 없음');
   });
