@@ -7,7 +7,8 @@ services:
       POSTGRES_PASSWORD: proofgate
       POSTGRES_DB: proofgate
     ports:
-      - "5432:5432"
+      # 호스트 포트는 POSTGRES_HOST_PORT, 기본 15432 (Windows가 5432를 예약 범위로 잡는 경우 회피), 컨테이너 안은 5432 유지
+      - "${POSTGRES_HOST_PORT:-15432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
