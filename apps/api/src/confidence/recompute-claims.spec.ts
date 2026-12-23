@@ -85,4 +85,39 @@ describe('recompute-claims', () => {
     const [result] = routeAt(prepareClaims([invalid], C, RULES), 0.8);
     expect(result?.documents.find((doc) => doc.predictedType === 'RECEIPT')?.reasons).toContain('SCHEMA_INVALID');
   });
+
+  // set-0064 L3 실측: 두 회차 모두 첫 행 금액 null, 나머지 금액은 한 행씩 밀림
+  const shifted = findSet((set) => set.setId === 'set-0064');
+  const shiftItems = (doc: RecomputeDocument): RecomputeDocument => {
+    const fields = doc.runs[0];
+    if (fields?.type !== 'ITEMIZED_BILL') return doc;
+    const items = (fields.items ?? []).map((item, index, all) => ({ ...item, amount: index === 0 ? null : (all[index - 1]?.amount ?? null) }));
+    return { ...doc, runs: [{ ...fields, items }, { ...fields, items }] };
+  };
+
+  it.each([['B', B], ['C', C]] as const)('set-0064 L3: 항목 금액이 null이면 이름이 모두 맞아도 NULL_FIELD로 검수 (구성 %s)', (_, signal) => {
+    const [result] = routeAt(prepareClaims([claimOf(shifted, 0, POOR, shiftItems)], signal, RULES), 0.8);
+    const doc = result?.documents.find((d) => d.predictedType === 'ITEMIZED_BILL');
+    expect((doc?.fields as { items: { amount: number | null }[] }).items.map((item) => item.amount)).toEqual([null, 18_040, 26_730]);
+    expect(doc?.reasons).toContain('NULL_FIELD');
+    expect(result?.route).toBe('NEEDS_REVIEW');
+  });
+
+  // 문서 유형별 전 필드와 항목 안의 값, 어디가 null이어도 그 문서에 NULL_FIELD
+  const nullCases = normal.documents.flatMap((doc) => {
+    const top = Object.keys(doc.fields).filter((key) => key !== 'type').map((key) => ({ type: doc.fields.type, path: key, fields: { ...doc.fields, [key]: null } }));
+    if (doc.fields.type !== 'ITEMIZED_BILL') return top;
+    const { items } = doc.fields;
+    const nested = (['name', 'amount'] as const).map((key) => ({ type: doc.fields.type, path: `items[].${key}`, fields: { ...doc.fields, items: (items ?? []).map((item, i) => (i === 0 ? { ...item, [key]: null } : item)) } }));
+    return [...top, ...nested];
+  });
+
+  it.each(nullCases)('$type $path 한 회차라도 null이면 NULL_FIELD로 검수', ({ type, fields }) => {
+    for (const runsOf of [(ok: unknown) => [fields, ok], (ok: unknown) => [ok, fields], () => [fields, fields]]) {
+      const edit = (doc: RecomputeDocument) => (doc.predictedType === type ? { ...doc, runs: runsOf(doc.runs[0]) as RecomputeDocument['runs'] } : doc);
+      const [result] = routeAt(prepareClaims([claimOf(normal, 0, GOOD, edit)], C, RULES), 0.8);
+      expect(result?.documents.find((doc) => doc.predictedType === type)?.reasons).toContain('NULL_FIELD');
+      expect(result?.route).toBe('NEEDS_REVIEW');
+    }
+  });
 });

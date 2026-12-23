@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { sameValue } from '@proofgate/eval';
 import type { DocumentType, ExtractedDocument } from '@proofgate/schema';
-import { CORE_FIELDS, computeConfidence, FIELD_CONFIDENCE } from './field-confidence';
+import { CORE_FIELDS, computeConfidence, FIELD_CONFIDENCE, hasNull, valueOf } from './field-confidence';
 
 // 회차 불일치 필드의 대형 모델 판정 신호, SPEC 7.5
 
@@ -31,17 +31,13 @@ export interface ResolvedExtraction {
   judged: { field: string; outcome: JudgeOutcome }[];
 }
 
-function valueOf(run: ExtractedDocument | null, key: string): unknown {
-  return run === null ? null : ((run as Record<string, unknown>)[key] ?? null);
-}
-
-// 판정 대상: 두 회차가 모두 스키마를 통과하고 둘 다 값이 있지만 서로 다른 필드 (computeConfidence의 0.5 조건과 같음)
+// 판정 대상: 두 회차가 모두 스키마를 통과하고 둘 다 null 없는 값이지만 서로 다른 필드 (computeConfidence의 0.5 조건과 같음)
 export function selectJudgeTargets(type: DocumentType, run1: ExtractedDocument | null, run2: ExtractedDocument | null): string[] {
   if (run1 === null || run2 === null) return [];
   return CORE_FIELDS[type].filter((key) => {
     const a = valueOf(run1, key);
     const b = valueOf(run2, key);
-    return a !== null && b !== null && !isDeepStrictEqual(a, b);
+    return !hasNull(a) && !hasNull(b) && !isDeepStrictEqual(a, b);
   });
 }
 

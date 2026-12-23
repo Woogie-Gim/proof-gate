@@ -23,8 +23,14 @@ export interface ConfidenceResult {
   documentConfidence: number;
 }
 
-function valueOf(run: ExtractedDocument | null, key: string): unknown {
+export function valueOf(run: ExtractedDocument | null, key: string): unknown {
   return run === null ? null : ((run as Record<string, unknown>)[key] ?? null);
+}
+
+// 값 자체나 배열, 객체 안의 값이 하나라도 null인지
+export function hasNull(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  return typeof value === 'object' && Object.values(value).some(hasNull);
 }
 
 // 스키마 위반 회차는 null로 받아 모든 필드를 읽지 못한 값으로 취급
@@ -34,7 +40,7 @@ export function computeConfidence(type: DocumentType, run1: ExtractedDocument | 
   for (const key of CORE_FIELDS[type]) {
     const a = valueOf(run1, key);
     const b = valueOf(run2, key);
-    if (a === null || b === null) {
+    if (hasNull(a) || hasNull(b)) {
       fieldConfidence[key] = FIELD_CONFIDENCE.NULL;
       nullFields.push(key);
     } else {

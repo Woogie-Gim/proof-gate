@@ -35,6 +35,13 @@ describe('computeConfidence', () => {
     expect(result.documentConfidence).toBe(0);
   });
 
+  it.each([['amount', { name: '검사료', amount: null }], ['name', { name: null, amount: 30_000 }]] as const)('항목 안의 %s이 어느 회차든 null이면 items가 0', (_, item) => {
+    const partial: ItemizedBill = { ...bill, items: [{ name: '진찰료', amount: 18_000 }, item] };
+    for (const [run1, run2] of [[partial, partial], [partial, bill], [bill, partial]] as const) {
+      expect(computeConfidence('ITEMIZED_BILL', run1, run2)).toMatchObject({ nullFields: ['items'], fieldConfidence: { items: 0, total: 1 }, documentConfidence: 0 });
+    }
+  });
+
   it('배열 필드는 깊은 비교', () => {
     expect(computeConfidence('ITEMIZED_BILL', bill, structuredClone(bill)).fieldConfidence.items).toBe(1);
     const changed = { ...bill, items: [{ name: '진찰료', amount: 18_000 }, { name: '검사료', amount: 31_000 }] };

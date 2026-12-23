@@ -1,4 +1,4 @@
-import type { BankCopy, Receipt } from '@proofgate/schema';
+import type { BankCopy, ItemizedBill, Receipt } from '@proofgate/schema';
 import { describe, expect, it } from 'vitest';
 import { classifyJudgment, type FieldJudgment, type JudgeSettings, resolveExtraction, selectJudgeTargets } from './judge-signal';
 
@@ -21,6 +21,13 @@ describe('selectJudgeTargets', () => {
     expect(selectJudgeTargets('RECEIPT', receipt, { ...misread, patientName: null })).toEqual(['hospital']);
     expect(selectJudgeTargets('RECEIPT', receipt, null)).toEqual([]);
     expect(selectJudgeTargets('RECEIPT', null, misread)).toEqual([]);
+  });
+
+  it('항목 안에 null이 있는 회차가 있으면 items를 고르지 않는다', () => {
+    const bill: ItemizedBill = { type: 'ITEMIZED_BILL', hospital: '온울내과의원', treatmentDate: '2026-11-15', items: [{ name: '진찰료', amount: 18_000 }], total: 18_000 };
+    const partial: ItemizedBill = { ...bill, items: [{ name: '진찰료', amount: null }] };
+    expect(selectJudgeTargets('ITEMIZED_BILL', bill, partial)).toEqual([]);
+    expect(selectJudgeTargets('ITEMIZED_BILL', partial, bill)).toEqual([]);
   });
 });
 

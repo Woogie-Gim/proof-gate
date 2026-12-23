@@ -47,6 +47,31 @@ describe('규칙 엔진과 참조 판정기 대조', () => {
     expect(checks).toHaveLength(normals.length * 2);
   });
 
+  // 라벨에는 null이 없으므로 세트마다 필드 하나를 비워 판정 불가 처리까지 대조
+  it.each(SEEDS)('seed %i: 값이 null이어도 엔진 위반 = 참조 판정기, 항목 금액 null이면 둘 다 R-01 위반 없음', (seed) => {
+    const { sets } = generateDataset({ seed });
+    const withFields = (set: ClaimSetLabel, docIndex: number, edit: (fields: Record<string, unknown>) => Record<string, unknown>): ClaimSetLabel =>
+      ({ ...set, documents: set.documents.map((doc, i) => (i === docIndex ? { ...doc, fields: edit(doc.fields) } : doc)) }) as ClaimSetLabel;
+    const mismatches = sets.flatMap((set, index) => {
+      const paths = set.documents.flatMap((doc, i) => Object.keys(doc.fields).filter((key) => key !== 'type').map((key) => ({ i, key })));
+      const path = paths[index % paths.length];
+      const billIndex = set.documents.findIndex((doc) => doc.fields.type === 'ITEMIZED_BILL');
+      const nullItem = (fields: Record<string, unknown>) => ({ ...fields, items: (fields.items as object[]).map((item, i) => (i === 0 ? { ...item, amount: null } : item)) });
+      const variants = [
+        ...(path === undefined ? [] : [{ name: path.key, set: withFields(set, path.i, (fields) => ({ ...fields, [path.key]: null })) }]),
+        ...(billIndex < 0 ? [] : [{ name: 'items[].amount', set: withFields(set, billIndex, nullItem) }]),
+      ];
+      const earlier = sets.slice(0, index);
+      return variants.flatMap((variant) => {
+        const engine = violationsOf(evaluateClaim({ documents: toRuleDocuments(variant.set), priorDocuments: earlier.flatMap(toRuleDocuments) }, CONFIG));
+        const reference = referenceViolations(variant.set, earlier, CONFIG);
+        const same = JSON.stringify(engine) === JSON.stringify(reference) && !(variant.name === 'items[].amount' && engine.includes('R-01'));
+        return same ? [] : [{ setId: set.setId, name: variant.name, engine, reference }];
+      });
+    });
+    expect(mismatches).toEqual([]);
+  });
+
   it('R-03 세트를 같은 파일로 다시 내면 SAME_FILE로 잡음', () => {
     const { sets } = generateDataset({ seed: 42 });
     const duplicate = sets.find((set) => set.scenario === 'R-03');

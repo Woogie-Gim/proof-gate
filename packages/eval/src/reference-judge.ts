@@ -38,8 +38,10 @@ export function referenceViolations(set: ClaimSetLabel, earlier: readonly ClaimS
   const violations: RuleId[] = [];
 
   if (claim?.claimAmount != null && bill?.items) {
-    const sum = bill.items.reduce((acc, item) => acc + (item.amount ?? 0), 0);
-    if (sum !== claim.claimAmount) violations.push('R-01');
+    // 금액을 읽지 못한 항목이 있으면 합계를 알 수 없어 판정 불가
+    let sum: number | null = 0;
+    for (const item of bill.items) sum = sum === null || item.amount === null ? null : sum + item.amount;
+    if (sum !== null && sum !== claim.claimAmount) violations.push('R-01');
   }
 
   const types = set.documents.map((doc) => doc.fields.type);
