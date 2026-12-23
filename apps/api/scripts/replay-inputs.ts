@@ -2,7 +2,7 @@ import './no-network';
 import { execSync } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
-import { assertTuningInput, type ClaimSetLabel, claimSetLabelSchema, type EvalCase, parseEvalCases, splitManifestSchema } from '@proofgate/eval';
+import { assertTuningInput, type ClaimSetLabel, claimSetLabelSchema, compareFields, type EvalCase, parseEvalCases, splitManifestSchema } from '@proofgate/eval';
 import { documentSchemas, type DocumentType, documentTypeSchema, type ExtractedDocument } from '@proofgate/schema';
 import { z } from 'zod';
 import type { ConfidenceConfig } from '../src/confidence/confidence-config';
@@ -225,4 +225,21 @@ export async function mockClaims(inputs: Inputs, judgeErrorRate: number): Promis
     }
   }
   return claims;
+}
+
+// 사유 없이 통과한 문서 수와 그중 핵심 필드 오독이 있는 문서 목록
+export function documentPass(cases: readonly EvalCase[]): { passed: number; misread: string[] } {
+  let passed = 0;
+  const misread: string[] = [];
+  for (const claim of cases) {
+    for (const doc of claim.documents) {
+      if (doc.reasons.length > 0) continue;
+      passed += 1;
+      const truth = claim.label.documents.find((d) => d.docId === doc.docId)?.fields;
+      if (truth === undefined) continue;
+      const core = compareFields(truth, doc.fields).filter((match) => !match.ok && match.weight === 'CORE');
+      if (core.length > 0) misread.push(`${claim.setId} L${claim.level} ${doc.docId.split('-').slice(2).join('-')}.${core.map((m) => m.field).join(',')}`);
+    }
+  }
+  return { passed, misread };
 }

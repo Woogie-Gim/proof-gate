@@ -6,7 +6,7 @@ import { clopperPearsonUpper, computeMetrics, type EvalMetrics, scriptArgs } fro
 import { loadConfidenceConfig } from '../src/confidence/confidence-config';
 import { prepareClaims, type RecomputeClaim, routeAt, type SignalConfig } from '../src/confidence/recompute-claims';
 import type { RuleConfig } from '../src/rules/rule-types';
-import { DEFAULT_JUDGE_ERROR_RATE, DEFAULT_SOURCE, gitCommit, loadInputs, MOCK_RULES, mockClaims, realClaims, REPO_ROOT, signalConfigs } from './replay-inputs';
+import { DEFAULT_JUDGE_ERROR_RATE, DEFAULT_SOURCE, documentPass, gitCommit, loadInputs, MOCK_RULES, mockClaims, realClaims, REPO_ROOT, signalConfigs } from './replay-inputs';
 
 // 평가 리포트 v1의 구성별 수치를 저장된 결과에서 다시 집계 (docs/eval/report-v1.md 출처 S3), 모델 API와 DB를 쓰지 않음
 // 예: pnpm --filter api report:replay
@@ -35,11 +35,14 @@ function summaryOf({ fields, claims }: Pick<EvalMetrics['overall'], 'fields' | '
 function configSummary(claims: readonly RecomputeClaim[], signal: SignalConfig, rules: RuleConfig) {
   const cases = routeAt(prepareClaims(claims, signal, rules), THRESHOLD);
   const metrics = computeMetrics(cases);
+  const { passed, misread } = documentPass(cases);
   return {
     overall: summaryOf(metrics.overall),
     byLevel: Object.fromEntries(metrics.byLevel.map((level) => [`L${level.level}`, summaryOf(level)])),
     fieldAccuracyByDocumentType: Object.fromEntries(metrics.byDocumentType.map((d) => [d.type, d.accuracy.display])),
     reasonMatchedByRule: Object.fromEntries(metrics.byRule.map((r) => [r.ruleId, r.reasonMatched.display])),
+    passedDocuments: passed,
+    misreadPassedDocuments: misread,
     normalClaimsInReview: cases
       .filter((c) => c.label.scenario === 'NORMAL' && c.route === 'NEEDS_REVIEW')
       .map((c) => `${c.setId} L${c.level} ${[...new Set(c.documents.flatMap((doc) => doc.reasons))].sort().join(',')}`),

@@ -4,7 +4,6 @@ import { writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
-  compareFields,
   computeMetrics,
   type CurveReport,
   type CurveSeries,
@@ -24,7 +23,7 @@ import sharp from 'sharp';
 import { type ConfidenceConfig, fieldGroupOf, loadConfidenceConfig } from '../src/confidence/confidence-config';
 import { findFormatViolations } from '../src/confidence/format-check';
 import { confidenceBreakpoints, type PreparedClaim, prepareClaims, type RecomputeClaim, routeAt, type SignalConfig } from '../src/confidence/recompute-claims';
-import { DEFAULT_JUDGE_ERROR_RATE, DEFAULT_SOURCE, EVAL_OUT, gitCommit, loadInputs, MOCK_RULES, mockClaims, readJson, realClaims, REPO_ROOT, signalConfigs } from './replay-inputs';
+import { DEFAULT_JUDGE_ERROR_RATE, DEFAULT_SOURCE, documentPass, EVAL_OUT, gitCommit, loadInputs, MOCK_RULES, mockClaims, readJson, realClaims, REPO_ROOT, signalConfigs } from './replay-inputs';
 
 // 저장된 실모델 결과와 판정으로 신뢰도 임계값 곡선을 다시 계산 (SPEC 6.7), 모델 API와 DB를 쓰지 않음
 // 모의 곡선은 저장된 모의 실행을 주입 시드로 재연해 같은 방식으로 계산 (가정 의존, 참고용)
@@ -122,18 +121,7 @@ function documentPassBody(prepared: Map<string, PreparedClaim[]>, signals: reado
   const lines = ['| 구성 | 임계값 | 통과 문서 | 핵심 오독 통과 문서 | 해당 문서 |', '| --- | --- | --- | --- | --- |'];
   for (const signal of signals) {
     for (const threshold of thresholds) {
-      let passed = 0;
-      const misread: string[] = [];
-      for (const claim of routeAt(prepared.get(signal.key) ?? [], threshold)) {
-        for (const doc of claim.documents) {
-          if (doc.reasons.length > 0) continue;
-          passed += 1;
-          const truth = claim.label.documents.find((d) => d.docId === doc.docId)?.fields;
-          if (truth === undefined) continue;
-          const core = compareFields(truth, doc.fields).filter((match) => !match.ok && match.weight === 'CORE');
-          if (core.length > 0) misread.push(`${claim.setId} L${claim.level} ${doc.docId.split('-').slice(2).join('-')}.${core.map((m) => m.field).join(',')}`);
-        }
-      }
+      const { passed, misread } = documentPass(routeAt(prepared.get(signal.key) ?? [], threshold));
       lines.push(`| ${signal.label} | ${threshold.toFixed(2)} | ${passed} | ${misread.length} | ${misread.join('; ') || '-'} |`);
     }
   }
