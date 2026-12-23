@@ -30,7 +30,7 @@ export function injectionConfigFromEnv(config: ConfigService<Env, true>): Inject
 }
 
 // MOCK_LLM 값으로 제공자 선택, false일 때만 Claude 제공자
-function createProvider(config: ConfigService<Env, true>, prisma: PrismaService): LlmProvider {
+export function createProvider(config: ConfigService<Env, true>, prisma: PrismaService): LlmProvider {
   if (!config.get('MOCK_LLM', { infer: true })) {
     return createClaudeProvider(
       {

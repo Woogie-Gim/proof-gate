@@ -45,6 +45,7 @@ import { CONFIDENCE_PRESETS, confidencePreset } from '../src/confidence/confiden
 import { type Env, envSchema } from '../src/config/env';
 import { createClaudeProvider } from '../src/llm/claude-provider.factory';
 import { roundUsd } from '../src/llm/cost';
+import { assertNoRealCalls, splitRunCalls } from '../src/llm/run-calls';
 import {
   describeRates,
   INJECTION_PROFILES,
@@ -276,6 +277,8 @@ interface LevelResult {
   cases: EvalCase[];
   // 비용 한도 차단으로 멈췄으면 그 사유
   aborted: string | null;
+  // 이 단계가 올린 전 문서(보조 세트 포함), 실비 집계 범위
+  documentIds: string[];
 }
 
 // 실모델 분석용 문서 기록: 두 회차 결과와 모델 호출
@@ -349,7 +352,9 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
       const durationMs = span._min.createdAt !== null && span._max.updatedAt !== null ? span._max.updatedAt.getTime() - span._min.createdAt.getTime() : undefined;
       cases.push({ setId: set.label.setId, level: set.level, label: set.label, route: routeSchema.parse(outcome.status), documents, ...(durationMs === undefined ? {} : { durationMs }) });
     }
-    return { cases, aborted };
+    // 단계 시작 때 테이블을 비우므로 남은 문서는 모두 이 단계의 것
+    const documentIds = (await ctx.prisma.document.findMany({ select: { id: true } })).map((doc) => doc.id);
+    return { cases, aborted, documentIds };
   } finally {
     await stopProcess(api);
     await stopProcess(worker);
@@ -612,16 +617,21 @@ async function main(): Promise<void> {
       console.log(`\n=== ${run.name} ===`);
       const runStarted = new Date();
       const runCases: EvalCase[] = [];
+      const documentIds = new Set<string>();
       let aborted: { level: number; reason: string } | null = null;
       for (const level of LEVELS) {
         const result = await runLevel(ctx, run, setsByLevel.get(level) ?? [], stepModel, judgeModel, auxiliary);
         runCases.push(...result.cases);
+        result.documentIds.forEach((id) => documentIds.add(id));
         if (result.aborted !== null) {
           aborted = { level, reason: result.aborted };
           break;
         }
       }
-      const calls = await ctx.prisma.llmCall.findMany({ where: { createdAt: { gte: runStarted } }, select: { step: true, costUsd: true, latencyMs: true } });
+      const recorded = await ctx.prisma.llmCall.findMany({ where: { createdAt: { gte: runStarted } }, select: { documentId: true, step: true, costUsd: true, latencyMs: true } });
+      const { own: calls, others } = splitRunCalls(recorded, documentIds);
+      if (others.length > 0) console.log(`  같은 시간의 다른 모델 호출 ${others.length}건은 이 실행의 실비에서 제외`);
+      if (MODE === 'mock') assertNoRealCalls(calls);
       const runUsd = roundUsd(calls.reduce((sum, call) => sum + Number(call.costUsd.toString()), 0));
       const byStep = new Map<string, { calls: number; usd: number }>();
       for (const call of calls) {
