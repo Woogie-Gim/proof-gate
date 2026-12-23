@@ -1,6 +1,6 @@
 {
  "description": "저장된 결과의 오프라인 재생 집계, 임계값 0.80. curve 도구와 같은 입력과 함수(prepareClaims, routeAt, computeMetrics)를 쓰며 모델 API와 DB 호출 없음",
- "gitCommit": "c75586f",
+ "gitCommit": "adf15cd",
  "datasetVersion": "seed42-n240-4b91f2e3",
  "split": "dev",
  "threshold": 0.8,
@@ -73,6 +73,11 @@
      "R-08": "100.0% (9/9)",
      "R-09": "100.0% (9/9)"
     },
+    "passedDocuments": 363,
+    "misreadPassedDocuments": [
+     "set-0019 L3 RECEIPT.hospital,patientName",
+     "set-0064 L3 BANK_COPY.accountHolder"
+    ],
     "normalClaimsInReview": [
      "set-0006 L2 R-07",
      "set-0010 L3 LOW_CONFIDENCE,R-07",
@@ -84,7 +89,7 @@
      "set-0062 L3 LOW_CONFIDENCE,R-07",
      "set-0064 L1 LOW_CONFIDENCE,R-09",
      "set-0064 L2 LOW_CONFIDENCE",
-     "set-0064 L3 LOW_CONFIDENCE,R-06",
+     "set-0064 L3 LOW_CONFIDENCE,NULL_FIELD,R-06",
      "set-0065 L3 LOW_CONFIDENCE",
      "set-0112 L3 LOW_CONFIDENCE,R-06,R-09",
      "set-0118 L3 LOW_CONFIDENCE",
@@ -152,6 +157,13 @@
      "R-08": "100.0% (9/9)",
      "R-09": "100.0% (9/9)"
     },
+    "passedDocuments": 378,
+    "misreadPassedDocuments": [
+     "set-0019 L3 RECEIPT.hospital,patientName",
+     "set-0041 L3 CLAIM_FORM.claimant,accountHolder",
+     "set-0041 L3 BANK_COPY.accountHolder",
+     "set-0064 L3 BANK_COPY.accountHolder"
+    ],
     "normalClaimsInReview": [
      "set-0006 L2 R-07",
      "set-0010 L3 LOW_CONFIDENCE,R-07",
@@ -159,7 +171,7 @@
      "set-0019 L3 LOW_CONFIDENCE,NULL_FIELD,R-09",
      "set-0062 L1 LOW_CONFIDENCE",
      "set-0064 L1 LOW_CONFIDENCE,R-09",
-     "set-0064 L3 R-06",
+     "set-0064 L3 LOW_CONFIDENCE,NULL_FIELD,R-06",
      "set-0112 L3 LOW_CONFIDENCE,R-06,R-09",
      "set-0168 L3 LOW_CONFIDENCE,NULL_FIELD,R-01"
     ]
@@ -224,6 +236,11 @@
      "R-08": "100.0% (9/9)",
      "R-09": "100.0% (9/9)"
     },
+    "passedDocuments": 369,
+    "misreadPassedDocuments": [
+     "set-0019 L3 RECEIPT.hospital,patientName",
+     "set-0064 L3 BANK_COPY.accountHolder"
+    ],
     "normalClaimsInReview": [
      "set-0006 L2 R-07",
      "set-0010 L3 LOW_CONFIDENCE,R-07",
@@ -233,7 +250,7 @@
      "set-0062 L1 LOW_CONFIDENCE",
      "set-0062 L3 LOW_CONFIDENCE",
      "set-0064 L1 LOW_CONFIDENCE,R-09",
-     "set-0064 L3 LOW_CONFIDENCE,R-06",
+     "set-0064 L3 LOW_CONFIDENCE,NULL_FIELD,R-06",
      "set-0065 L3 LOW_CONFIDENCE",
      "set-0112 L3 LOW_CONFIDENCE,R-06,R-09",
      "set-0118 L3 LOW_CONFIDENCE",
@@ -306,6 +323,15 @@
      "R-08": "100.0% (21/21)",
      "R-09": "100.0% (21/21)"
     },
+    "passedDocuments": 1329,
+    "misreadPassedDocuments": [
+     "set-0104 L2 BANK_COPY.maskedAccountNumber",
+     "set-0105 L3 BANK_COPY.maskedAccountNumber",
+     "set-0131 L3 CLAIM_FORM.accountHolder",
+     "set-0135 L3 BANK_COPY.maskedAccountNumber",
+     "set-0158 L3 BANK_COPY.maskedAccountNumber",
+     "set-0239 L3 RECEIPT.paidAmount"
+    ],
     "normalClaimsInReview": [
      "set-0004 L1 LOW_CONFIDENCE",
      "set-0006 L1 R-07",
@@ -469,6 +495,17 @@
      "R-08": "100.0% (21/21)",
      "R-09": "100.0% (21/21)"
     },
+    "passedDocuments": 1407,
+    "misreadPassedDocuments": [
+     "set-0104 L2 BANK_COPY.maskedAccountNumber",
+     "set-0007 L3 BANK_COPY.maskedAccountNumber",
+     "set-0105 L3 BANK_COPY.maskedAccountNumber",
+     "set-0131 L3 CLAIM_FORM.accountHolder",
+     "set-0135 L3 BANK_COPY.maskedAccountNumber",
+     "set-0158 L3 BANK_COPY.maskedAccountNumber",
+     "set-0213 L3 BANK_COPY.maskedAccountNumber",
+     "set-0239 L3 RECEIPT.paidAmount"
+    ],
     "normalClaimsInReview": [
      "set-0006 L1 R-07",
      "set-0052 L1 LOW_CONFIDENCE,NULL_FIELD,R-02",
@@ -582,6 +619,11 @@
      "R-08": "100.0% (21/21)",
      "R-09": "100.0% (21/21)"
     },
+    "passedDocuments": 1348,
+    "misreadPassedDocuments": [
+     "set-0131 L3 CLAIM_FORM.accountHolder",
+     "set-0239 L3 RECEIPT.paidAmount"
+    ],
     "normalClaimsInReview": [
      "set-0006 L1 R-07",
      "set-0052 L1 LOW_CONFIDENCE,NULL_FIELD,R-02",
