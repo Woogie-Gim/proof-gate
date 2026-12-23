@@ -2,7 +2,7 @@
 
 증빙 서류를 읽고 검증해 자동 처리할 건과 사람이 검수할 건을 가려내는 에이전트 파이프라인입니다.
 
-> 상태: 개발 중 (설계 및 세팅 단계). 모든 데이터는 합성 서류와 공개 샘플만 사용하며 실제 개인정보는 사용하지 않습니다.
+> 상태: 개발 중 (W5 신뢰도와 평가셋). 업로드부터 자동 승인과 검수 분기까지의 파이프라인과 개발셋 평가를 마쳤고, 홀드아웃 최종 측정이 남았습니다. 검수 화면과 모의 ERP 연동(W6), 배포(W7), 대시보드(W8)는 아직 구현 전입니다. 모든 데이터는 합성 서류와 공개 샘플만 사용하며 실제 개인정보는 사용하지 않습니다.
 
 ## 문제 정의
 
@@ -79,11 +79,18 @@
 
 ## 실행 방법
 
-세팅이 끝나면 이 항목을 채웁니다.
+현재는 API와 워커까지 실행할 수 있고 웹 화면은 W6에 추가합니다. 기본값은 모의 응답(`MOCK_LLM=true`)이라 모델 API 비용이 들지 않습니다.
 
 ```bash
-# 예정
 pnpm install
-docker compose up -d
-pnpm dev
+cp .env.example .env
+docker compose up -d                 # Postgres, Redis, SeaweedFS
+pnpm db:generate
+pnpm build:packages
+pnpm --filter api db:migrate
+pnpm --filter api dev                # API
+pnpm --filter api dev:worker         # 큐 워커, 다른 터미널에서 실행
+pnpm run check                       # 타입 검사, 린트, 단위 테스트
 ```
+
+평가 재현 방법은 [평가 리포트 v1](docs/eval/report-v1.md#11-재현)에 있습니다.
