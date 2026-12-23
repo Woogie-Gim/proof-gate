@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { completedSets, MergeConflictError, mergeCases, resumeMismatches } from './merge.js';
+import { MergeConflictError, mergeCases, pendingSetsByLevel, resumeMismatches } from './merge.js';
 import type { ReportMeta } from './report.js';
 import type { EvalCase } from './types.js';
 
@@ -24,11 +24,17 @@ describe('mergeCases', () => {
   });
 });
 
-describe('completedSets', () => {
-  it('고른 단계가 모두 있는 세트만 완료로 본다', () => {
-    const previous = [evalCase('set-0001', 1), evalCase('set-0001', 2), evalCase('set-0001', 3), evalCase('set-0002', 1)];
-    expect([...completedSets(previous, [1, 2, 3])]).toEqual(['set-0001']);
-    expect([...completedSets(previous, [1])].sort()).toEqual(['set-0001', 'set-0002']);
+describe('pendingSetsByLevel', () => {
+  // L1은 모두 끝나고 L2 도중 멈춘 실행
+  const previous = [evalCase('set-0001', 1), evalCase('set-0002', 1), evalCase('set-0001', 2)];
+
+  it('단계마다 끝나지 않은 세트만 남긴다', () => {
+    expect(pendingSetsByLevel(previous, ['set-0001', 'set-0002'], [1, 2, 3])).toEqual(new Map([[1, []], [2, ['set-0002']], [3, ['set-0001', 'set-0002']]]));
+  });
+
+  it('남은 것만 실행하면 겹침 없이 전체가 채워진다', () => {
+    const next = [...pendingSetsByLevel(previous, ['set-0001', 'set-0002'], [1, 2, 3])].flatMap(([level, ids]) => ids.map((id) => evalCase(id, level)));
+    expect(mergeCases(previous, next)).toHaveLength(6);
   });
 });
 

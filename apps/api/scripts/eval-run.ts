@@ -1,28 +1,23 @@
 import { type ChildProcess, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import {
   analyzeRealRun,
   assertInSplit,
-  completedSets,
   assertSampleForRun,
   buildReport,
   type ClaimSetLabel,
-  claimSetLabelSchema,
   computeMetrics,
-  type DatasetManifest,
-  datasetManifestSchema,
-  DatasetVersionError,
   type EvalCase,
   type EvalDocument,
   type ConfidenceMeta,
   type EvalReport,
   HOLDOUT_WARNING,
-  manifestMismatches,
   mergeCases,
   parseEvalCases,
+  pendingSetsByLevel,
   renderMarkdown,
   type RealAnalysis,
   renderAnalysisMarkdown,
@@ -34,7 +29,6 @@ import {
   scriptArgs,
   selectSplit,
   type SplitManifest,
-  splitManifestSchema,
   splitNameSchema,
 } from '@proofgate/eval';
 import { documentTypeSchema } from '@proofgate/schema';
@@ -56,6 +50,7 @@ import {
   NO_INJECTION,
   planInjections,
 } from '../src/llm/error-injection';
+import { mergeSteps, readSucceededSteps, seedSteps, type StoredStep, storedStepsSchema } from '../src/pipeline/step-cache';
 import { PrismaLlmCallStore } from '../src/llm/llm-call-ledger';
 import { loadLlmConfig } from '../src/llm/llm-config';
 import type { MockFixtureIndex } from '../src/llm/mock-fixtures';
@@ -76,10 +71,13 @@ import {
   createFlowContext,
   estimateRunCost,
   loadSetFiles,
+  loadSplitManifest,
+  readDatasetManifest,
   printEstimate,
   readLabel,
   readRenderedSetIds,
   resetPipeline,
+  sleep,
   startProcess,
   upload,
   usd,
@@ -125,12 +123,13 @@ const { values } = parseArgs({
     sample: { type: 'string' },
     'fit-budget': { type: 'boolean', default: false },
     resume: { type: 'string' },
+    // 모의 전용, 분기가 끝난 claim이 이 수에 닿으면 중단 (이어 실행 재현)
+    'abort-after': { type: 'string' },
   },
 });
 
 const MODE = z.enum(['mock', 'real']).parse(values.mode);
 const SPLIT = splitNameSchema.parse(values.split);
-const DATASETS_DIR = join(REPO_ROOT, 'packages/eval/datasets');
 const LEVELS = z.array(z.coerce.number().int().min(1).max(3)).min(1).parse((values.levels ?? (MODE === 'mock' ? '1,2,3' : '1')).split(','));
 // 실모델 기본 대상은 작게, 표본 매니페스트를 주면 표본 전체가 기본
 const SMALL_REAL_DEFAULT = MODE === 'real' && values.sample === undefined;
@@ -138,7 +137,8 @@ const PER_SCENARIO = values['per-scenario'] === undefined ? (SMALL_REAL_DEFAULT 
 const LIMIT = values.limit === undefined ? (SMALL_REAL_DEFAULT ? 2 : undefined) : z.coerce.number().int().positive().parse(values.limit);
 const FIT_BUDGET = values['fit-budget'];
 if (FIT_BUDGET && MODE !== 'real') throw new Error('--fit-budget은 실모델 모드 전용');
-if (values.resume !== undefined && MODE !== 'real') throw new Error('--resume은 실모델 모드 전용');
+const ABORT_AFTER = values['abort-after'] === undefined ? null : z.coerce.number().int().positive().parse(values['abort-after']);
+if (ABORT_AFTER !== null && MODE !== 'mock') throw new Error('--abort-after는 모의 모드 전용');
 if (values.judge !== undefined) throw new Error('--judge는 없어졌음, --confidence A(판정 끔) 또는 B, C(판정 켬, 기본 C) 사용');
 const PRESET = z.enum(CONFIDENCE_PRESETS).parse(values.confidence.toUpperCase());
 // A는 판정 끔, B와 C는 모의와 실모델 모두 판정 켬
@@ -148,6 +148,7 @@ const JUDGE_ERROR_RATE = z.coerce.number().min(0).max(1).parse(values['judge-err
 const PRESET_SUFFIX = PRESET === 'C' ? '' : `-${PRESET.toLowerCase()}`;
 const PORT = Number(values.port);
 const TIMEOUT_MS = Number(values.timeout) * 1000;
+const DRAIN_MS = 60_000;
 const FIXTURES_PATH = join(EVAL_OUT, 'mock-fixtures.json');
 const routeSchema = z.enum(['AUTO_APPROVED', 'NEEDS_REVIEW']);
 
@@ -175,25 +176,6 @@ function printSetupGuide(): void {
 비용 상한: LLM_MONTHLY_BUDGET_USD(월), EVAL_RUN_BUDGET_USD(이번 실행 상한)`);
 }
 
-// 현재 라벨 전체와 일치하는 커밋된 분할 매니페스트, 없으면 평가하지 않음 (SPEC 6.8)
-async function loadSplitManifest(manifest: DatasetManifest): Promise<SplitManifest> {
-  const labelsDir = join(EVAL_OUT, 'labels');
-  const files = (await readdir(labelsDir)).filter((name) => name.endsWith('.json')).sort();
-  const sets = await Promise.all(files.map(async (name) => claimSetLabelSchema.parse(JSON.parse(await readFile(join(labelsDir, name), 'utf8')))));
-  const dataset = { manifest, sets };
-  const candidates = existsSync(DATASETS_DIR) ? (await readdir(DATASETS_DIR)).filter((name) => name.endsWith('.json')).sort() : [];
-  const reasons: string[] = [];
-  for (const name of candidates) {
-    const candidate = splitManifestSchema.parse(JSON.parse(await readFile(join(DATASETS_DIR, name), 'utf8')));
-    const problems = manifestMismatches(candidate, dataset);
-    if (problems.length === 0) return candidate;
-    reasons.push(`${name}: ${problems[0] ?? ''}`);
-  }
-  throw new DatasetVersionError(
-    `현재 라벨(${sets.length}세트)과 일치하는 분할 매니페스트가 packages/eval/datasets에 없음. 생성기나 규칙이 바뀌었으면 pnpm --filter eval split -- --seed ${manifest.config.seed}로 새 버전을 만들고 커밋하세요. ${reasons.join(' / ')}`,
-  );
-}
-
 // 표본 매니페스트를 읽고 현재 분할과 같은 평가셋 버전인지, 모두 개발용인지 확인 (SPEC 6.6)
 async function loadSample(splitManifest: SplitManifest): Promise<SampleManifest | null> {
   if (values.sample === undefined) return null;
@@ -208,6 +190,7 @@ interface PreviousRun {
   path: string;
   meta: ReportMeta;
   cases: EvalCase[];
+  steps: StoredStep[];
 }
 
 // 이어 실행할 이전 리포트와 claim 원자료, meta는 원 실행 기록을 그대로 씀 (SPEC 6.6 이어 실행)
@@ -217,8 +200,10 @@ async function loadPrevious(): Promise<PreviousRun | null> {
   if (path === undefined || !path.endsWith('.json')) throw new Error(`이전 리포트 없음: ${values.resume}`);
   const casesPath = path.replace(/(\.recomputed)?\.json$/, '.cases.json');
   if (!existsSync(casesPath)) throw new Error(`이전 claim 원자료 없음: ${casesPath}`);
-  const stored = z.object({ meta: z.looseObject({ mode: z.literal('real'), generatedAt: z.string() }) }).parse(JSON.parse(await readFile(path, 'utf8')));
-  return { path, meta: stored.meta as unknown as ReportMeta, cases: parseEvalCases(JSON.parse(await readFile(casesPath, 'utf8'))) };
+  const stored = z.object({ meta: z.looseObject({ mode: z.literal(MODE), generatedAt: z.string() }) }).parse(JSON.parse(await readFile(path, 'utf8')));
+  const stepsPath = casesPath.replace(/\.cases\.json$/, '.steps.json');
+  const steps = existsSync(stepsPath) ? storedStepsSchema.parse(JSON.parse(await readFile(stepsPath, 'utf8'))) : [];
+  return { path, meta: stored.meta as unknown as ReportMeta, cases: parseEvalCases(JSON.parse(await readFile(casesPath, 'utf8'))), steps };
 }
 
 // 분할 안에서 표본 또는 --sets, --per-scenario, 그리고 --limit 순으로 대상 세트를 우선순위 순서대로 고름
@@ -275,15 +260,17 @@ async function stopProcess(child: ChildProcess): Promise<void> {
 
 interface LevelResult {
   cases: EvalCase[];
-  // 비용 한도 차단으로 멈췄으면 그 사유
+  // 성공한 모델 단계 결과, 이어 실행에서 재사용
+  steps: StoredStep[];
+  // 비용 한도나 시간 초과로 멈췄으면 그 사유
   aborted: string | null;
   // 이 단계가 올린 전 문서(보조 세트 포함), 실비 집계 범위
   documentIds: string[];
 }
 
 // 실모델 분석용 문서 기록: 두 회차 결과와 모델 호출
-async function documentDetail(ctx: FlowContext, documentId: string, extract: Awaited<ReturnType<typeof adoptedExtract>>): Promise<Pick<EvalDocument, 'runs' | 'calls'>> {
-  const calls = await ctx.prisma.llmCall.findMany({ where: { documentId }, orderBy: { createdAt: 'asc' } });
+async function documentDetail(ctx: FlowContext, documentIds: string[], extract: Awaited<ReturnType<typeof adoptedExtract>>): Promise<Pick<EvalDocument, 'runs' | 'calls'>> {
+  const calls = await ctx.prisma.llmCall.findMany({ where: { documentId: { in: documentIds } }, orderBy: { createdAt: 'asc' } });
   return {
     runs: (extract?.runs ?? []).map((r) => (r.ok ? { ok: true, fields: r.fields, attempts: r.attempts } : { ok: false, fields: null, attempts: r.attempts })),
     calls: calls.map((call) => ({
@@ -297,10 +284,28 @@ async function documentDetail(ctx: FlowContext, documentId: string, extract: Awa
   };
 }
 
+// 이전 실행의 단계 결과를 재사용한 문서는 그 결과를 만든 문서의 호출도 함께 조회
+async function callSources(ctx: FlowContext, documentId: string, seeded: ReadonlySet<string>): Promise<string[]> {
+  const logs = await ctx.prisma.auditLog.findMany({ where: { documentId, action: 'STEP_REUSED' }, select: { result: true } });
+  const sources = logs.flatMap((log) => z.object({ sourceDocumentId: z.string() }).safeParse(log.result).data?.sourceDocumentId ?? []);
+  return [documentId, ...new Set(sources.filter((id) => seeded.has(id)))];
+}
+
+// 새 잡을 막고 진행 중인 호출이 기록될 때까지 기다린 뒤 종료, 남은 잡은 다른 워커가 받지 않게 비움
+async function stopEarly(ctx: FlowContext, processes: ChildProcess[]): Promise<void> {
+  await ctx.queue.pause();
+  const deadline = Date.now() + DRAIN_MS;
+  while ((await ctx.queue.getActiveCount()) > 0 && Date.now() < deadline) await sleep(200);
+  for (const child of processes) await stopProcess(child);
+  await ctx.queue.obliterate({ force: true });
+}
+
 // 한 단계 실행: 초기화, 기동, R-03 외 세트와 R-03 세트 순서로 업로드, 분기 대기, 결과 수집
-// 실모델은 비용 한도 차단을 감지하면 대기를 멈추고 분기까지 끝난 claim만 모음
-async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepModel: StepModel, judgeModel: StepModel | undefined, auxiliary: Set<string>): Promise<LevelResult> {
+// 비용 한도 차단이나 시간 초과면 대기를 멈추고 분기까지 끝난 claim만 모음
+async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepModel: StepModel, judgeModel: StepModel | undefined, auxiliary: Set<string>, cached: readonly StoredStep[], finishedBefore: number): Promise<LevelResult> {
   await resetPipeline(ctx);
+  await seedSteps(ctx.prisma, cached);
+  const seeded = new Set(cached.map((step) => step.documentId));
   const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(PORT), ...run.childEnv };
   const api = startProcess('main.js', env);
   const worker = startProcess('worker.js', env);
@@ -308,7 +313,11 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
     await waitForApi(ctx);
     const started = Date.now();
     const claimIdOf = new Map<SetInput, string>();
-    const abortCheck = MODE === 'real' ? () => budgetBlocked(ctx) : undefined;
+    const abortCheck = async () => {
+      if (ABORT_AFTER === null) return MODE === 'real' ? budgetBlocked(ctx) : null;
+      const claims = await ctx.prisma.claim.findMany({ where: { documents: { some: {}, every: { status: { in: [...FINAL_STATUSES] } } } }, select: { id: true } });
+      return finishedBefore + claims.length >= ABORT_AFTER ? `--abort-after ${ABORT_AFTER}` : null;
+    };
     let aborted: string | null = null;
     for (const phase of [sets.filter((set) => set.label.scenario !== 'R-03'), sets.filter((set) => set.label.scenario === 'R-03')]) {
       const ids: string[] = [];
@@ -317,15 +326,18 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
         claimIdOf.set(set, claimId);
         ids.push(claimId);
       }
-      aborted = await waitForFinal(ctx, ids, TIMEOUT_MS, abortCheck);
-      if (aborted !== null) break;
+      aborted = await waitForFinal(ctx, ids, TIMEOUT_MS, abortCheck).catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+      if (aborted !== null) {
+        await stopEarly(ctx, [api, worker]);
+        break;
+      }
     }
     const level = sets[0]?.level ?? 0;
     const elapsed = ((Date.now() - started) / 1000).toFixed(1);
     console.log(
       aborted === null
         ? `  L${level}: ${sets.length}세트, 문서 ${sets.reduce((sum, set) => sum + set.files.length, 0)}건 분기 완료 (${elapsed}s)`
-        : `  L${level}: 비용 한도로 중단 (${elapsed}s), 분기까지 끝난 claim만 집계`,
+        : `  L${level}: 중단 (${elapsed}s), 분기까지 끝난 claim만 집계: ${aborted}`,
     );
 
     const cases: EvalCase[] = [];
@@ -345,7 +357,7 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
           fields: extract?.fields ?? null,
           reasons: doc.reasons,
           injected: run.injection === null ? [] : planInjections(run.injection, doc.fileHash, set.level),
-          ...(MODE === 'real' ? await documentDetail(ctx, doc.documentId, extract) : {}),
+          ...(MODE === 'real' ? await documentDetail(ctx, await callSources(ctx, doc.documentId, seeded), extract) : {}),
         });
       }
       const span = await ctx.prisma.document.aggregate({ where: { claimId }, _min: { createdAt: true }, _max: { updatedAt: true } });
@@ -354,7 +366,9 @@ async function runLevel(ctx: FlowContext, run: EvalRun, sets: SetInput[], stepMo
     }
     // 단계 시작 때 테이블을 비우므로 남은 문서는 모두 이 단계의 것
     const documentIds = (await ctx.prisma.document.findMany({ select: { id: true } })).map((doc) => doc.id);
-    return { cases, aborted, documentIds };
+    const steps = await readSucceededSteps(ctx.prisma);
+    if (cached.length > 0) console.log(`  L${level}: 이전 단계 결과 ${cached.length}건 재사용 가능, 새로 실행한 모델 단계 ${mergeSteps(cached, steps).length - cached.length}건`);
+    return { cases, steps, aborted, documentIds };
   } finally {
     await stopProcess(api);
     await stopProcess(worker);
@@ -381,7 +395,7 @@ async function confidenceThreshold(ctx: FlowContext, env: Env): Promise<number> 
 }
 
 // 리포트 저장, 실모델은 분석 부록을 붙이고 저장한 파일 경로를 돌려줌
-async function saveReport(report: EvalReport, run: EvalRun, cases: readonly EvalCase[], analysis: RealAnalysis | null): Promise<string[]> {
+async function saveReport(report: EvalReport, run: EvalRun, cases: readonly EvalCase[], analysis: RealAnalysis | null, steps: readonly StoredStep[] | null): Promise<string[]> {
   const markdown = analysis === null ? renderMarkdown(report) : `${renderMarkdown(report)}\n${renderAnalysisMarkdown(analysis)}`;
   const dir = join(EVAL_OUT, 'eval');
   await mkdir(dir, { recursive: true });
@@ -391,6 +405,10 @@ async function saveReport(report: EvalReport, run: EvalRun, cases: readonly Eval
   await writeFile(`${base}.md`, markdown);
   // 부분 집합 재계산용 claim 단위 원자료
   await writeFile(`${base}.cases.json`, `${JSON.stringify(cases)}\n`);
+  if (steps !== null) {
+    await writeFile(`${base}.steps.json`, `${JSON.stringify(steps)}\n`);
+    written.push(`${base}.steps.json`);
+  }
   if (analysis !== null) {
     await writeFile(`${base}.analysis.json`, `${JSON.stringify(analysis, null, 2)}\n`);
     written.push(`${base}.analysis.json`);
@@ -419,6 +437,11 @@ async function checkKeyExposure(paths: readonly string[]): Promise<void> {
   }
   console.log(`  키 노출 검사: 파일 ${paths.length}개, 키 문자열 포함 ${keyHits}개, 키 접두어 포함 ${prefixHits}개`);
   if (keyHits + prefixHits > 0) process.exitCode = 1;
+}
+
+function injectionMeta(run: EvalRun): ReportMeta['injection'] {
+  const active = run.injection !== null && run.injection !== NO_INJECTION ? run.injection : null;
+  return { name: run.name, seed: active?.seed ?? null, rates: active === null ? {} : describeRates(active) };
 }
 
 function percentile(sorted: readonly number[], p: number): number {
@@ -450,9 +473,7 @@ async function main(): Promise<void> {
   }
   assertBuilt();
   const env = envSchema.parse({ ...process.env, MOCK_LLM: MODE === 'real' ? 'false' : 'true' });
-  const manifestPath = join(EVAL_OUT, 'manifest.json');
-  if (!existsSync(manifestPath)) throw new Error('라벨 manifest 없음, pnpm --filter eval generate -- --seed 42 먼저 실행');
-  const manifest = datasetManifestSchema.parse(JSON.parse(await readFile(manifestPath, 'utf8')));
+  const manifest = await readDatasetManifest();
   const splitManifest = await loadSplitManifest(manifest);
 
   const ctx = createFlowContext(PORT, 'eval:run');
@@ -465,29 +486,34 @@ async function main(): Promise<void> {
     let resumeNote: string | null = null;
     if (previous !== null) {
       // 이전 실행에 고른 단계가 모두 있는 세트는 다시 올리지 않아 모델을 다시 부르지 않음
-      const done = completedSets(previous.cases, LEVELS);
-      const skipped = picked.filter((label) => done.has(label.setId)).map((label) => label.setId);
-      picked = picked.filter((label) => !done.has(label.setId));
-      resumeNote = `이어 실행: ${previous.meta.generatedAt} 실행(커밋 ${previous.meta.gitCommit ?? '알 수 없음'})의 claim ${previous.cases.length}건을 재사용하고 세트 ${skipped.length}개(${skipped.join(', ')})는 다시 호출하지 않음`;
+      const pending = new Set([...pendingSetsByLevel(previous.cases, picked.map((label) => label.setId), LEVELS).values()].flat());
+      picked = picked.filter((label) => pending.has(label.setId));
+      resumeNote = `이어 실행: ${previous.meta.generatedAt} 실행(커밋 ${previous.meta.gitCommit ?? '알 수 없음'})의 claim ${previous.cases.length}건을 재사용하고 남은 claim만 실행, 저장된 모델 단계 결과 ${previous.steps.length}건은 다시 호출하지 않음`;
       console.log(resumeNote);
       if (picked.length === 0) throw new Error('이어 실행할 세트가 없음');
     }
-    let { labels, auxiliary } = withAuxiliary(picked, inSplit);
-    if (labels.length === 0) throw new Error(`${SPLIT} 분할에 렌더된 세트가 없음`);
+    // 단계마다 끝나지 않은 세트와 그 R-03 원 세트
+    const planLevels = (targets: ClaimSetLabel[]): Map<number, Selection> => {
+      const pending = pendingSetsByLevel(previous?.cases ?? [], targets.map((label) => label.setId), LEVELS);
+      return new Map([...pending].map(([level, ids]) => [level, withAuxiliary(targets.filter((label) => ids.includes(label.setId)), inSplit)]));
+    };
+    const setsWithPrevious = (targets: ClaimSetLabel[]) => new Set([...targets, ...(previous?.cases ?? [])].map(({ setId }) => setId)).size;
+    let plan = planLevels(picked);
+    if (picked.length === 0) throw new Error(`${SPLIT} 분할에 렌더된 세트가 없음`);
     const splitTotal = splitManifest.sets.filter((set) => set.split === SPLIT).length;
     if (inSplit.length < splitTotal) console.log(`주의: ${SPLIT} 분할 ${splitTotal}세트 중 ${inSplit.length}세트만 렌더됨`);
-    const loadLevels = async (targets: ClaimSetLabel[]) => {
+    const loadLevels = async (levels: Map<number, Selection>) => {
       const byLevel = new Map<number, SetInput[]>();
-      for (const level of LEVELS) byLevel.set(level, await Promise.all(targets.map((label) => loadSetFiles(label, level))));
+      for (const [level, { labels }] of levels) byLevel.set(level, await Promise.all(labels.map((label) => loadSetFiles(label, level))));
       return byLevel;
     };
-    let setsByLevel = await loadLevels(labels);
+    let setsByLevel = await loadLevels(plan);
     let allSets = [...setsByLevel.values()].flat();
     let sampleMeta: ReportMeta['sample'];
     const fitNotes: string[] = [];
     console.log(`평가셋 ${splitManifest.version}, 분할 ${SPLIT === 'holdout' ? '홀드아웃' : '개발용'}${sample === null ? '' : `, 표본 ${sample.name}`}`);
     if (SPLIT === 'holdout') console.log(HOLDOUT_WARNING);
-    console.log(`모드 ${MODE}, 세트 ${labels.length - auxiliary.size} (+보조 ${auxiliary.size}), 단계 ${LEVELS.map((l) => `L${l}`).join(', ')}`);
+    console.log(`모드 ${MODE}, 단계별 세트 ${[...plan].map(([level, { labels, auxiliary }]) => `L${level} ${labels.length - auxiliary.size} (+보조 ${auxiliary.size})`).join(', ')}`);
 
     let runs: EvalRun[];
     let stepModel: StepModel;
@@ -497,6 +523,11 @@ async function main(): Promise<void> {
     // 워커와 같은 설정 파일과 구성으로 계산한 설정 버전, 판정 모델은 아래에서 정함
     const configVersion = confidencePreset(loadConfidenceConfig(env.CONFIDENCE_CONFIG_PATH), PRESET).confidence.version;
     const confidenceMeta: ConfidenceMeta = { preset: PRESET, configVersion, judge: null };
+    const checkResume = (current: ReportMeta['model']) => {
+      if (previous === null) return;
+      const problems = resumeMismatches(previous.meta, { mode: MODE, dataset: { ...previous.meta.dataset, version: splitManifest.version, split: SPLIT }, model: current, confidence: confidenceMeta });
+      if (problems.length > 0) throw new Error(`이전 실행과 조건이 달라 이어 실행할 수 없음: ${problems.join(', ')}`);
+    };
     if (MODE === 'mock') {
       // 전 단계 PNG 해시로 픽스처 인덱스 작성, 모의 제공자는 해시로 정답을 찾음
       const index: MockFixtureIndex = {};
@@ -536,6 +567,7 @@ async function main(): Promise<void> {
           },
         };
       };
+      checkResume(model);
       runs = values['skip-none'] ? [] : [mockRun('none', '주입 없음', null)];
       runs.push(profile === 'uniform' ? mockRun('uniform', `균등 주입 ${rate}`, 'uniform') : mockRun('injected', `주입 있음 (${profile})`, profile));
       if (values.stress) runs.push(mockRun('stress', '스트레스 주입', 'stress'));
@@ -546,12 +578,7 @@ async function main(): Promise<void> {
       if (JUDGE) judgeModel = { model: provider.judgeModel, promptVersion: provider.promptVersions.judge };
       if (judgeModel !== undefined) confidenceMeta.judge = { ...judgeModel };
       model = { id: provider.model, promptVersions: provider.promptVersions };
-      if (previous !== null) {
-        const problems = resumeMismatches(previous.meta, { mode: MODE, dataset: { ...previous.meta.dataset, version: splitManifest.version, split: SPLIT }, model, confidence: confidenceMeta });
-        if (problems.length > 0) throw new Error(`이전 실행과 조건이 달라 이어 실행할 수 없음: ${problems.join(', ')}`);
-      }
-      // 표본 사용 세트 수에 이어 실행으로 재사용한 세트를 더함
-      const previousSets = previous === null ? 0 : new Set(previous.cases.map((c) => c.setId)).size;
+      checkResume(model);
       // 판정 구성이면 단계별 문서당 불일치 필드 수로 판정 비용 추정 (SPEC 7.4)
       const judgeEstimate = JUDGE ? loadLlmConfig(env.LLM_CONFIG_PATH).judgeEstimate : null;
       let estimate = await estimateRunCost(provider, store, env, allSets, judgeEstimate);
@@ -585,14 +612,14 @@ async function main(): Promise<void> {
         const message = `한도 맞춤: 기준 추정 ${usd(estimate.estimateTotal)} > 허용 한도 ${usd(estimate.limit)}, 대상 ${picked.length}세트 중 우선순위 앞 ${kept.length}세트(${scenarios(kept)})만 실행하고 ${excluded.length}세트 제외`;
         console.log(`\n${message}\n제외: ${excluded.join(', ')}`);
         fitNotes.push(message);
-        ({ labels, auxiliary } = withAuxiliary(kept, inSplit));
-        setsByLevel = await loadLevels(labels);
+        plan = planLevels(kept);
+        setsByLevel = await loadLevels(plan);
         allSets = [...setsByLevel.values()].flat();
         estimate = await estimateRunCost(provider, store, env, allSets, judgeEstimate);
         printEstimate(estimate, env);
-        if (sample !== null) sampleMeta = { name: sample.name, total: sample.sets.length, used: kept.length + previousSets, excluded };
+        if (sample !== null) sampleMeta = { name: sample.name, total: sample.sets.length, used: setsWithPrevious(kept), excluded };
       } else if (sample !== null) {
-        sampleMeta = { name: sample.name, total: sample.sets.length, used: picked.length + previousSets, excluded: [] };
+        sampleMeta = { name: sample.name, total: sample.sets.length, used: setsWithPrevious(picked), excluded: [] };
       }
       estimateMaxUsd = estimate.estimateTotal;
       // 추정은 참고용 경고, 실제 차단은 자식 워커 월 상한(누적 실비 기준)과 한도 중단이 맡음 (SPEC 6.6, 7.4)
@@ -613,14 +640,24 @@ async function main(): Promise<void> {
       }];
     }
 
+    if (previous !== null) {
+      const [only, ...rest] = runs;
+      if (only === undefined || rest.length > 0) throw new Error('--resume은 실행 하나만 이어 붙임, 모의는 --skip-none 필요');
+      if (!isDeepStrictEqual(injectionMeta(only), previous.meta.injection)) throw new Error('이전 실행과 주입 설정이 달라 이어 실행할 수 없음');
+    }
+
     for (const run of runs) {
       console.log(`\n=== ${run.name} ===`);
       const runStarted = new Date();
       const runCases: EvalCase[] = [];
       const documentIds = new Set<string>();
+      let steps: StoredStep[] = previous?.steps ?? [];
       let aborted: { level: number; reason: string } | null = null;
       for (const level of LEVELS) {
-        const result = await runLevel(ctx, run, setsByLevel.get(level) ?? [], stepModel, judgeModel, auxiliary);
+        const sets = setsByLevel.get(level) ?? [];
+        if (sets.length === 0) continue;
+        const result = await runLevel(ctx, run, sets, stepModel, judgeModel, plan.get(level)?.auxiliary ?? new Set(), previous?.steps ?? [], runCases.length);
+        steps = mergeSteps(steps, result.steps);
         runCases.push(...result.cases);
         result.documentIds.forEach((id) => documentIds.add(id));
         if (result.aborted !== null) {
@@ -652,7 +689,7 @@ async function main(): Promise<void> {
       }
       if (aborted !== null) {
         const skipped = LEVELS.filter((level) => level > aborted.level).map((level) => `L${level}`);
-        notes.push(`비용 한도로 L${aborted.level}에서 중단, 분기까지 끝난 claim ${runCases.length}건만 집계${skipped.length > 0 ? `, ${skipped.join(', ')} 미실행` : ''}: ${aborted.reason}`);
+        notes.push(`L${aborted.level}에서 중단, 분기까지 끝난 claim ${runCases.length}건만 집계${skipped.length > 0 ? `, ${skipped.join(', ')} 미실행` : ''}: ${aborted.reason}`);
       }
       notes.push(`신뢰도 구성 ${PRESET} (${confidenceMeta.configVersion}, SPEC 7.5).`);
       if (JUDGE && MODE === 'mock') {
@@ -667,11 +704,7 @@ async function main(): Promise<void> {
       const meta: ReportMeta = {
         title: reportTitle(`평가 리포트 (${MODE === 'mock' ? '모의' : '실모델'}, ${SPLIT === 'holdout' ? '홀드아웃' : '개발용'}, ${run.name})`, SPLIT),
         mode: MODE,
-        injection: {
-          name: run.name,
-          seed: run.injection === null || run.injection === NO_INJECTION ? null : run.injection.seed,
-          rates: run.injection === null || run.injection === NO_INJECTION ? {} : describeRates(run.injection),
-        },
+        injection: injectionMeta(run),
         generatedAt: new Date().toISOString(),
         gitCommit: commit,
         dataset: {
@@ -684,7 +717,7 @@ async function main(): Promise<void> {
           claims: cases.length,
           documents: cases.reduce((sum, c) => sum + c.documents.length, 0),
           levels: LEVELS,
-          auxiliarySets: [...auxiliary],
+          auxiliarySets: [...new Set([...plan.values()].flatMap(({ auxiliary }) => [...auxiliary]))].filter((setId) => !cases.some((c) => c.setId === setId)),
         },
         model,
         rules: { claimDeadlineYears: env.RULE_CLAIM_DEADLINE_YEARS, autoApproveLimit: env.RULE_AUTO_APPROVE_LIMIT_KRW },
@@ -710,7 +743,11 @@ async function main(): Promise<void> {
       const report = buildReport(meta, computeMetrics(cases));
       printSummary(report);
       const analysis = MODE === 'real' ? analyzeRealRun(cases, { mockRate: INJECTION_RATE.uniform }) : null;
-      const written = await saveReport(report, run, cases, analysis);
+      const written = await saveReport(report, run, cases, analysis, MODE === 'real' || aborted !== null ? steps : null);
+      if (aborted !== null) {
+        console.log(`  중단됨, 이어 실행: 같은 명령에 --resume ${written[0] ?? ''}`);
+        process.exitCode = 1;
+      }
       if (MODE === 'real') await checkKeyExposure(written);
     }
   } finally {

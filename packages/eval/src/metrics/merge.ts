@@ -22,13 +22,10 @@ export function mergeCases(previous: readonly EvalCase[], next: readonly EvalCas
   return [...previous, ...next].sort((a, b) => a.setId.localeCompare(b.setId) || a.level - b.level);
 }
 
-// 이전 실행에 고른 단계가 모두 있는 세트, 이어 실행에서 다시 올리지 않음
-export function completedSets(previous: readonly EvalCase[], levels: readonly number[]): Set<string> {
-  const levelsBySet = new Map<string, Set<number>>();
-  for (const evalCase of previous) {
-    levelsBySet.set(evalCase.setId, (levelsBySet.get(evalCase.setId) ?? new Set()).add(evalCase.level));
-  }
-  return new Set([...levelsBySet].filter(([, done]) => levels.every((level) => done.has(level))).map(([setId]) => setId));
+// 단계마다 이전 실행에 claim이 없는 세트, 세트 순서는 입력 순서 유지
+export function pendingSetsByLevel(previous: readonly EvalCase[], setIds: readonly string[], levels: readonly number[]): Map<number, string[]> {
+  const done = new Set(previous.map(caseKey));
+  return new Map(levels.map((level) => [level, setIds.filter((setId) => !done.has(caseKey({ setId, level })))]));
 }
 
 // 두 실행이 같은 조건인지, 다르면 그 차이 목록

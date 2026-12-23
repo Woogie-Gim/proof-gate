@@ -1,8 +1,8 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { type ClaimSetLabel, claimSetLabelSchema } from '@proofgate/eval';
+import { type ClaimSetLabel, claimSetLabelSchema, type DatasetManifest, datasetManifestSchema, DatasetVersionError, manifestMismatches, type SplitManifest, splitManifestSchema } from '@proofgate/eval';
 import type { DocumentType } from '@proofgate/schema';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Queue } from 'bullmq';
@@ -27,6 +27,7 @@ import { sha256Hex } from '../src/storage/storage-key';
 export const REPO_ROOT = resolve(__dirname, '../../..');
 export const API_DIR = resolve(__dirname, '..');
 export const EVAL_OUT = join(REPO_ROOT, 'packages/eval/out');
+const DATASETS_DIR = join(REPO_ROOT, 'packages/eval/datasets');
 export const RENDER_DIR = join(EVAL_OUT, 'render');
 export const FINAL_STATUSES = ['AUTO_APPROVED', 'NEEDS_REVIEW'] as const;
 export const CONTENT_STEPS = ['MASK', 'QUALITY', 'CLASSIFY', 'EXTRACT'] as const;
@@ -99,6 +100,32 @@ export async function readRenderedSetIds(): Promise<string[]> {
 
 export async function readLabel(setId: string): Promise<ClaimSetLabel> {
   return claimSetLabelSchema.parse(JSON.parse(await readFile(join(EVAL_OUT, 'labels', `${setId}.json`), 'utf8')));
+}
+
+// 생성된 라벨 전체의 매니페스트
+export async function readDatasetManifest(): Promise<DatasetManifest> {
+  const manifestPath = join(EVAL_OUT, 'manifest.json');
+  if (!existsSync(manifestPath)) throw new Error('라벨 manifest 없음, pnpm --filter eval generate -- --seed 42 먼저 실행');
+  return datasetManifestSchema.parse(JSON.parse(await readFile(manifestPath, 'utf8')));
+}
+
+// 현재 라벨 전체와 일치하는 커밋된 분할 매니페스트, 없으면 평가하지 않음 (SPEC 6.8)
+export async function loadSplitManifest(manifest: DatasetManifest): Promise<SplitManifest> {
+  const labelsDir = join(EVAL_OUT, 'labels');
+  const files = (await readdir(labelsDir)).filter((name) => name.endsWith('.json')).sort();
+  const sets = await Promise.all(files.map(async (name) => claimSetLabelSchema.parse(JSON.parse(await readFile(join(labelsDir, name), 'utf8')))));
+  const dataset = { manifest, sets };
+  const candidates = existsSync(DATASETS_DIR) ? (await readdir(DATASETS_DIR)).filter((name) => name.endsWith('.json')).sort() : [];
+  const reasons: string[] = [];
+  for (const name of candidates) {
+    const candidate = splitManifestSchema.parse(JSON.parse(await readFile(join(DATASETS_DIR, name), 'utf8')));
+    const problems = manifestMismatches(candidate, dataset);
+    if (problems.length === 0) return candidate;
+    reasons.push(`${name}: ${problems[0] ?? ''}`);
+  }
+  throw new DatasetVersionError(
+    `현재 라벨(${sets.length}세트)과 일치하는 분할 매니페스트가 packages/eval/datasets에 없음. 생성기나 규칙이 바뀌었으면 pnpm --filter eval split -- --seed ${manifest.config.seed}로 새 버전을 만들고 커밋하세요. ${reasons.join(' / ')}`,
+  );
 }
 
 // 라벨의 서류마다 지정 단계 PNG를 읽고 파일 해시 계산
@@ -182,7 +209,7 @@ export async function waitForFinal(
     await sleep(300);
   }
   const stuck = await ctx.prisma.document.findMany({ where: notFinal, select: { id: true, status: true } });
-  throw new Error(`분기 대기 시간 초과, 미완료 ${stuck.length}건: ${stuck.map((doc) => `${doc.id}=${doc.status}`).join(', ')}`);
+  throw new Error(`분기 대기 시간 초과, 미완료 ${stuck.length}건, 일부: ${stuck.slice(0, 5).map((doc) => `${doc.id}=${doc.status}`).join(', ')}`);
 }
 
 // 비용 상한 차단(BudgetExceededError)으로 실패한 단계가 있으면 그 오류 메시지

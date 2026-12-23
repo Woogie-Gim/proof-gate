@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { type ClaimSetLabel, scriptArgs } from '@proofgate/eval';
+import { assertInSplit, type ClaimSetLabel, scriptArgs, selectSplit } from '@proofgate/eval';
 import { config } from 'dotenv';
 import { z } from 'zod';
 import { ERROR_KINDS, type ErrorKind, INJECTION_RATE, type InjectionConfig, NO_INJECTION, planInjections, uniformRates } from '../src/llm/error-injection';
@@ -20,6 +20,8 @@ import {
   collect as collectOutcome,
   createFlowContext,
   loadSetFiles,
+  loadSplitManifest,
+  readDatasetManifest,
   readLabel,
   readRenderedSetIds,
   reasonsOf,
@@ -71,13 +73,15 @@ function check(ok: boolean, message: string): void {
   if (!ok) failures.push(message);
 }
 
-// 렌더 매니페스트와 라벨에서 세트를 고르고 PNG 해시로 픽스처 인덱스 작성
+// 렌더 매니페스트와 라벨에서 개발용 세트만 고르고 PNG 해시로 픽스처 인덱스 작성
 async function loadSets(): Promise<SetInput[]> {
   const level = Number(values.level);
-  const labels = await Promise.all((await readRenderedSetIds()).map(readLabel));
+  const splitManifest = await loadSplitManifest(await readDatasetManifest());
+  const labels = selectSplit(await Promise.all((await readRenderedSetIds()).map(readLabel)), splitManifest, 'dev');
 
   const perScenario = Number(values['per-scenario']);
   const requested = values.sets?.split(',');
+  if (requested !== undefined) assertInSplit(requested, splitManifest, 'dev');
   const counts = new Map<string, number>();
   const selected = labels.filter((label) => {
     if (requested !== undefined) return requested.includes(label.setId);
