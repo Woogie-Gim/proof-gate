@@ -50,7 +50,15 @@ async function login(loginId: string, password: string): Promise<string> {
   return z.string().parse(body.accessToken);
 }
 
-const CLAIM_FORM: ExtractedDocument = { type: 'CLAIM_FORM', claimant: '확인용', claimDate: '2026-10-08', claimAmount: 30_000, accountHolder: '확인용' };
+// 실행마다 다른 병원 이름, 다른 청구와 R-03으로 겹치지 않게 함
+function claimFields(claimAmount: number): ExtractedDocument[] {
+  const place = { hospital: `확인용 ${randomBytes(6).toString('hex')}`, treatmentDate: '2026-10-07' };
+  return [
+    { type: 'CLAIM_FORM', claimant: '확인용', claimDate: '2026-10-08', claimAmount, accountHolder: '확인용' },
+    { type: 'ITEMIZED_BILL', ...place, items: [{ name: '진찰료', amount: claimAmount }], total: claimAmount },
+    { type: 'RECEIPT', ...place, patientName: '확인용', paidAmount: claimAmount },
+  ];
+}
 
 function snapshotOf(fields: ExtractedDocument): ReviewSnapshot {
   const names = Object.keys(fields).filter((key) => key !== 'type');
@@ -66,16 +74,30 @@ function snapshotOf(fields: ExtractedDocument): ReviewSnapshot {
   };
 }
 
-// 검수 대기 문서 1건이 든 claim
-async function createTask(): Promise<{ taskId: string; documentId: string }> {
+interface CheckTask {
+  taskId: string;
+  documentId: string;
+}
+
+// 세 서류가 모두 검수 대기인 claim, 순서는 청구서, 세부내역서, 영수증
+async function createClaim(claimAmount = 30_000): Promise<[CheckTask, CheckTask, CheckTask]> {
   const claim = await prisma.claim.create({ data: {} });
   claimIds.push(claim.id);
-  const doc = await prisma.document.create({
-    data: { claimId: claim.id, type: 'CLAIM_FORM', status: 'NEEDS_REVIEW', fileHash: randomBytes(32).toString('hex'), s3Key: 'review-check' },
-  });
-  await prisma.validation.create({ data: { documentId: doc.id, ruleId: 'R-09', passed: true, detail: { applicable: false, code: null, evidence: [] } } });
-  const task = await prisma.reviewTask.create({ data: { documentId: doc.id, reasons: ['LOW_CONFIDENCE'], snapshot: snapshotOf(CLAIM_FORM) } });
-  return { taskId: task.id, documentId: doc.id };
+  const tasks: CheckTask[] = [];
+  for (const fields of claimFields(claimAmount)) {
+    const doc = await prisma.document.create({
+      data: { claimId: claim.id, type: fields.type, status: 'NEEDS_REVIEW', fileHash: randomBytes(32).toString('hex'), s3Key: 'review-check' },
+    });
+    await prisma.pipelineStep.create({ data: { documentId: doc.id, step: 'VALIDATE', status: 'SUCCEEDED', result: { violations: [], checks: [], fields } } });
+    await prisma.validation.create({ data: { documentId: doc.id, ruleId: 'R-09', passed: true, detail: { applicable: false, code: null, evidence: [] } } });
+    const task = await prisma.reviewTask.create({ data: { documentId: doc.id, reasons: ['LOW_CONFIDENCE'], snapshot: snapshotOf(fields) } });
+    tasks.push({ taskId: task.id, documentId: doc.id });
+  }
+  return tasks as [CheckTask, CheckTask, CheckTask];
+}
+
+async function createTask(): Promise<CheckTask> {
+  return (await createClaim())[0];
 }
 
 async function cleanup(): Promise<void> {
@@ -131,6 +153,39 @@ async function run(): Promise<void> {
 
   await checkParallel(reviewer, '승인', 'approve', () => ({ version: 0 }), 'ALREADY_DECIDED');
   await checkParallel(reviewer, '수정', 'corrections', (index) => ({ version: 0, corrections: [{ field: 'claimAmount', value: 1000 + index }] }), 'VERSION_CONFLICT');
+  await checkRevalidation(reviewer);
+}
+
+// 수정 후 재판정, 한도 초과 승인, 같은 claim의 서류 두 건 동시 처리
+async function checkRevalidation(token: string): Promise<void> {
+  const correct = (task: CheckTask, version: number, value: number) =>
+    call(token, 'POST', `/review/tasks/${task.taskId}/corrections`, { version, corrections: [{ field: 'claimAmount', value }] });
+  const approve = (task: CheckTask, version: number) => call(token, 'POST', `/review/tasks/${task.taskId}/approve`, { version });
+
+  const [form, bill] = await createClaim();
+  const broken = await correct(form, 0, 1);
+  check(broken.status === 200 && JSON.stringify(broken.body.blockingRules) === '["R-01"]', '금액을 틀리게 수정 -> R-01 위반으로 재판정');
+  const blocked = await Promise.all([approve(form, 1), approve(bill, 0)]);
+  check(blocked.every((result) => result.status === 409 && result.body.code === 'RULE_VIOLATION'), '두 서류 승인 -> 409 RULE_VIOLATION');
+  await correct(form, 1, 30_000);
+  check((await approve(form, 2)).status === 200, '금액을 바로잡은 뒤 승인 -> 200');
+
+  const [large] = await createClaim(1_500_000);
+  const accepted = await approve(large, 0);
+  check(accepted.status === 200 && JSON.stringify(accepted.body.violatedRules) === '["R-05"]', '한도 초과(R-05)만 남은 승인 -> 200');
+
+  // 청구서를 틀리게 고치는 요청과 세부내역서 승인이 겹쳐도, 승인이 뒤에 처리되면 새 위반을 봐야 함
+  let inconsistent = 0;
+  for (let round = 0; round < PARALLEL; round++) {
+    const [target, sibling] = await createClaim();
+    await Promise.all([correct(target, 0, 1), approve(sibling, 0)]);
+    const [fixLog, approveLog] = await Promise.all([
+      prisma.auditLog.findFirst({ where: { documentId: target.documentId, action: 'REVIEW_CORRECTED' } }),
+      prisma.auditLog.findFirst({ where: { documentId: sibling.documentId, action: 'REVIEW_APPROVED' } }),
+    ]);
+    if (fixLog === null || (approveLog !== null && approveLog.id > fixLog.id)) inconsistent++;
+  }
+  check(inconsistent === 0, `같은 청구의 수정과 승인 동시 ${PARALLEL}회 -> 위반을 놓친 승인 ${inconsistent}건`);
 }
 
 // 같은 version으로 동시에 보낸 요청 중 하나만 성공하고 기록도 1건씩만 남는지 확인

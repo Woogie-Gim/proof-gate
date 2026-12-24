@@ -33,6 +33,7 @@ pnpm --filter eval test:render            # Playwright Chromium이 필요한 렌
 pnpm run check            # CI와 같은 순서로 generate, validate, typecheck, lint, test
 pnpm --filter api db:migrate  # Prisma 마이그레이션 생성과 적용
 pnpm --filter api seed:dev    # 개발용 역할별 계정 생성 (로컬 DB 전용, .env의 SEED_*_PASSWORD 필요)
+pnpm --filter api review:check  # 실제 Postgres에서 로그인, 검수 결정, 재판정, 동시 처리 확인 (seed:dev 필요, 확인용 claim만 만들고 지움, check 제외)
 pnpm --filter api db:check    # DB 연결과 멱등 제약 확인
 pnpm --filter api s3:check    # S3 버킷 접근과 업로드, 다운로드 왕복 확인
 pnpm --filter api flow:check -- --per-scenario 2 --level 2  # 렌더 PNG 업로드부터 분기까지 모의 응답 통합 확인, 오류 주입 없음과 있음, 중복 재사용, 개발용 세트만 (로컬 인프라와 렌더 결과 필요, check 제외, 파이프라인 테이블을 비움)

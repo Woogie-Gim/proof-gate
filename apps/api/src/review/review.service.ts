@@ -5,6 +5,8 @@ import type { AuthUser } from '../auth/access';
 import type { Prisma } from '../generated/prisma/client';
 import type { DecisionAction, DocumentStatus, DocumentType, ReviewStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
+import { checksForDocument, violationsOf } from '../rules/rule-engine';
+import { blockingRulesOf, ClaimRevalidationService } from './claim-revalidation';
 import { type Correction, correctionInputSchema, correctionsSchema, mergeCorrections, parseCorrections } from './corrections';
 import { type ReviewSnapshot, reviewSnapshotSchema } from './review-snapshot';
 import { type RuleResultView, toRuleResult } from './rule-outcome';
@@ -52,8 +54,8 @@ export interface ReviewTaskDetail extends ReviewTaskSummary {
   fields: ReviewFieldView[];
   corrections: Correction[];
   rules: RuleResultView[];
-  // 수정 후 규칙을 다시 판정하지 않아 규칙 결과가 수정 전 값 기준이면 true
-  rulesOutdated: boolean;
+  // 남아 있으면 승인할 수 없는 위반 규칙
+  blockingRules: string[];
 }
 
 export interface ReviewChangeResult {
@@ -61,6 +63,8 @@ export interface ReviewChangeResult {
   status: ReviewStatus;
   documentStatus: DocumentStatus;
   version: number;
+  violatedRules: string[];
+  blockingRules: string[];
 }
 
 const taskInclude = { document: { include: { validations: { orderBy: { ruleId: 'asc' } } } } } as const satisfies Prisma.ReviewTaskInclude;
@@ -69,6 +73,13 @@ type TaskWithRules = Prisma.ReviewTaskGetPayload<{ include: typeof taskInclude }
 type Tx = Prisma.TransactionClient;
 
 const reasonsSchema = z.array(z.string());
+// 같은 claim 요청이 잠금을 기다릴 시간과 재판정 시간
+const TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 15_000 };
+
+// 저장된 규칙 결과의 위반 규칙 ID
+function violatedRulesOf(task: TaskWithRules): string[] {
+  return task.document.validations.map(toRuleResult).filter((rule) => rule.outcome === 'VIOLATED').map((rule) => rule.ruleId);
+}
 
 function snapshotOf(task: { snapshot: unknown }): ReviewSnapshot | null {
   return task.snapshot === null ? null : reviewSnapshotSchema.parse(task.snapshot);
@@ -110,6 +121,7 @@ export class ReviewService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly revalidation: ClaimRevalidationService,
   ) {}
 
   // 미결 작업만, 우선순위가 같으면 오래된 순서
@@ -140,11 +152,11 @@ export class ReviewService {
       fields: toFields(snapshot, corrections),
       corrections,
       rules: task.document.validations.map(toRuleResult),
-      rulesOutdated: corrections.length > 0,
+      blockingRules: blockingRulesOf(violatedRulesOf(task)),
     };
   }
 
-  // 추출 원본은 그대로 두고 수정값만 저장
+  // 추출 원본은 그대로 두고 수정값만 저장한 뒤 claim 규칙을 다시 판정
   async correct(id: string, input: z.infer<typeof correctInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
     return this.prisma.$transaction(async (tx) => {
       const task = await this.loadOpen(tx, id, input.version);
@@ -154,14 +166,16 @@ export class ReviewService {
       const incoming = parseCorrections(task.document.type, input.corrections);
       const corrections = mergeCorrections(correctionsSchema.parse(task.corrections), incoming);
       const version = await this.lock(tx, task, { status: 'IN_PROGRESS', corrections, assignedTo: user.id });
+      const violatedRules = violationsOf(checksForDocument(await this.revalidation.revalidate(tx, task.document.claimId), task.documentId));
       await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: 'CORRECT_FIELD' } });
       await this.record(tx, 'REVIEW_CORRECTED', task, user, {
         fromVersion: task.version,
         version,
         fields: [...new Set(incoming.map((correction) => correction.field))],
+        violatedRules,
       });
-      return { id, status: 'IN_PROGRESS', documentStatus: task.document.status, version };
-    });
+      return { id, status: 'IN_PROGRESS', documentStatus: task.document.status, version, violatedRules, blockingRules: blockingRulesOf(violatedRules) };
+    }, TRANSACTION_OPTIONS);
   }
 
   approve(id: string, input: z.infer<typeof approveInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
@@ -182,6 +196,14 @@ export class ReviewService {
     return this.prisma.$transaction(async (tx) => {
       const task = await this.loadOpen(tx, id, input.version);
       const version = await this.lock(tx, task, { status: 'DONE', assignedTo: user.id });
+      // 다른 서류의 수정이 반영되도록 승인 시점에 다시 판정, 반려는 규칙과 무관
+      const violatedRules = decision.action === 'APPROVE'
+        ? violationsOf(checksForDocument(await this.revalidation.revalidate(tx, task.document.claimId), task.documentId))
+        : violatedRulesOf(task);
+      const blockingRules = blockingRulesOf(violatedRules);
+      if (decision.action === 'APPROVE' && blockingRules.length > 0) {
+        throw new ConflictException({ code: 'RULE_VIOLATION', message: `규칙 위반이 남아 승인할 수 없음: ${blockingRules.join(', ')}`, rules: blockingRules });
+      }
       // 검수 대기 문서만 전진, 다른 경로로 상태가 바뀌었으면 전체 롤백
       const { count } = await tx.document.updateMany({ where: { id: task.documentId, status: 'NEEDS_REVIEW' }, data: { status: decision.to } });
       if (count !== 1) {
@@ -194,11 +216,11 @@ export class ReviewService {
         from: 'NEEDS_REVIEW',
         to: decision.to,
         corrected: correctionsSchema.parse(task.corrections).map((correction) => correction.field),
-        violatedRules: task.document.validations.map(toRuleResult).filter((rule) => rule.outcome === 'VIOLATED').map((rule) => rule.ruleId),
+        violatedRules,
         hasNote: input.note !== undefined,
       });
-      return { id, status: 'DONE', documentStatus: decision.to, version };
-    });
+      return { id, status: 'DONE', documentStatus: decision.to, version, violatedRules, blockingRules };
+    }, TRANSACTION_OPTIONS);
   }
 
   private async load(client: Pick<Tx, 'reviewTask'>, id: string): Promise<TaskWithRules> {
@@ -209,7 +231,9 @@ export class ReviewService {
     return task;
   }
 
+  // claim을 잠근 뒤 다시 읽어 확인
   private async loadOpen(tx: Tx, id: string, version: number): Promise<TaskWithRules> {
+    await this.revalidation.lockClaim(tx, (await this.load(tx, id)).document.claimId);
     const task = await this.load(tx, id);
     if (task.status === 'DONE' || task.document.status !== 'NEEDS_REVIEW') {
       throw this.alreadyDecided();

@@ -30,12 +30,14 @@ import { measureImageQuality, qualityResultSchema } from '../quality/measure-ima
 import { QUALITY_CONFIG } from '../quality/quality.module';
 import { type QualityConfig, unknownQualityScore } from '../quality/quality-score';
 import { PipelineQueueService } from '../queue/pipeline-queue.service';
+import { applyCorrections, correctionsSchema } from '../review/corrections';
 import { buildReviewSnapshot, type ReviewSnapshot } from '../review/review-snapshot';
 import { classifyOutcome } from '../routing/classify-outcome';
 import { decideRoute } from '../routing/decide-route';
 import { REQUIRED_TYPES } from '../rules/r02-required-documents';
 import { checksForDocument, evaluateClaim, violationsOf } from '../rules/rule-engine';
-import { RULE_IDS, type RuleConfig, type RuleDocument } from '../rules/rule-types';
+import { ruleConfigFrom, validationData } from '../rules/rule-config';
+import { RULE_IDS, type RuleDocument } from '../rules/rule-types';
 import { storageKey } from '../storage/storage-key';
 import { StorageService } from '../storage/storage.service';
 import { validationTargets } from './claim-readiness';
@@ -96,7 +98,12 @@ const ruleCheckSchema = z.object({
   detail: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(z.string())])),
 });
 
-export const validateResultSchema = z.object({ violations: z.array(z.string()), checks: z.array(ruleCheckSchema) });
+export const validateResultSchema = z.object({
+  violations: z.array(z.string()),
+  checks: z.array(ruleCheckSchema),
+  // 규칙에 쓴 이 문서의 값, 검수 수정 후 재판정에 사용. 2026-12-24 이전 행에는 없음
+  fields: extractedDocumentSchema.nullable().optional(),
+});
 
 export const routeResultSchema = z.object({
   route: z.enum(['AUTO_APPROVED', 'NEEDS_REVIEW']),
@@ -315,28 +322,29 @@ export class PipelineService {
     await this.runner.run(this.target(doc), 'VALIDATE', validateResultSchema, async () => {
       const siblings = await this.prisma.document.findMany({ where: { claimId: doc.claimId }, orderBy: { createdAt: 'asc' } });
       const documents = await Promise.all(siblings.map((sibling) => this.ruleDocument(sibling)));
-      const checks = checksForDocument(evaluateClaim({ documents, priorDocuments: await this.priorDocuments(doc.claimId, siblings) }, this.ruleConfig()), doc.id);
+      const checks = checksForDocument(evaluateClaim({ documents, priorDocuments: await this.priorDocuments(doc.claimId, siblings) }, ruleConfigFrom(this.config)), doc.id);
 
       for (const check of checks) {
-        const data = { passed: check.passed, detail: { applicable: check.applicable, code: check.code, evidence: check.evidence, ...check.detail } };
+        const data = validationData(check);
         await this.prisma.validation.upsert({
           where: { documentId_ruleId: { documentId: doc.id, ruleId: check.ruleId } },
           create: { documentId: doc.id, ruleId: check.ruleId, ...data },
           update: data,
         });
       }
-      return { violations: violationsOf(checks), checks };
+      return { violations: violationsOf(checks), checks, fields: documents.find((item) => item.documentId === doc.id)?.fields ?? null };
     });
     await this.advance(doc, 'VALIDATED');
     await this.queue.enqueue(doc.id, 'ROUTE');
   }
 
-  // 규칙 입력 문서, 분류 실패 문서는 유형과 값 없이 넣어 R-02가 분류 실패 수를 셈
+  // 규칙 입력 문서, 검수자가 고친 값이 있으면 반영. 분류 실패 문서는 유형과 값 없이 넣어 R-02가 분류 실패 수를 셈
   private async ruleDocument(doc: Document, requireExtract = true): Promise<RuleDocument> {
     const base = { documentId: doc.id, claimId: doc.claimId, fileHash: doc.fileHash, type: doc.type };
     if (doc.type === null) return { ...base, fields: null };
     const result = await this.resolvedResultOf(doc.fileHash, requireExtract);
-    return { ...base, fields: result?.fields ?? null };
+    const task = await this.prisma.reviewTask.findFirst({ where: { documentId: doc.id }, orderBy: { createdAt: 'desc' }, select: { corrections: true } });
+    return { ...base, fields: applyCorrections(doc.type, result?.fields ?? null, correctionsSchema.parse(task?.corrections ?? [])) };
   }
 
   // R-03 비교 대상, 이 claim보다 먼저 만들어진 claim의 같은 파일 문서와 핵심 키 유형 문서
@@ -350,13 +358,6 @@ export class PipelineService {
       orderBy: { createdAt: 'asc' },
     });
     return Promise.all(priors.map((prior) => this.ruleDocument(prior, false)));
-  }
-
-  private ruleConfig(): RuleConfig {
-    return {
-      claimDeadlineYears: this.config.get('RULE_CLAIM_DEADLINE_YEARS', { infer: true }),
-      autoApproveLimit: this.config.get('RULE_AUTO_APPROVE_LIMIT_KRW', { infer: true }),
-    };
   }
 
   // 위반, 스키마 위반, null, 신뢰도로 분기하고 검수 대상이면 검수 작업 생성
