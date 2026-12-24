@@ -1,0 +1,284 @@
+import { type INestApplication, Module } from '@nestjs/common';
+import { APP_GUARD, NestFactory } from '@nestjs/core';
+import { JwtModule, JwtService } from '@nestjs/jwt';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AuditService } from '../audit/audit.service';
+import type { AuthUser } from '../auth/access';
+import { AccessGuard } from '../auth/access.guard';
+import { PrismaService } from '../prisma/prisma.service';
+import type { ReviewSnapshot } from './review-snapshot';
+import { ReviewController } from './review.controller';
+import { ReviewService } from './review.service';
+
+const uuid = (n: number) => `019b0000-0000-7000-8000-${String(n).padStart(12, '0')}`;
+const TASK = uuid(100);
+const DOC = uuid(200);
+const FILE_HASH = 'a'.repeat(64);
+const USERS: AuthUser[] = [
+  { id: uuid(1), name: '업로더', role: 'UPLOADER' },
+  { id: uuid(2), name: '검수자1', role: 'REVIEWER' },
+  { id: uuid(3), name: '검수자2', role: 'REVIEWER' },
+  { id: uuid(4), name: '관리자', role: 'ADMIN' },
+];
+const [UPLOADER, REVIEWER, REVIEWER2, ADMIN] = USERS.map((user) => user.id) as [string, string, string, string];
+
+const SNAPSHOT: ReviewSnapshot = {
+  fields: { type: 'CLAIM_FORM', claimant: '홍길순', claimDate: '2026-10-07', claimAmount: 48_123, accountHolder: '홍길순' },
+  fieldDetails: {
+    claimant: { source: 'pending', confidence: 0.5 },
+    claimDate: { source: 'agree', confidence: 1 },
+    claimAmount: { source: 'agree', confidence: 1 },
+    accountHolder: { source: 'agree', confidence: 0.97 },
+  },
+  formatViolations: [],
+  documentConfidence: 0.5,
+  threshold: 0.8,
+  confidenceVersion: 'confidence-v2',
+  model: 'mock-small',
+  promptVersion: 'extract-v1',
+};
+
+type Row = Record<string, unknown>;
+
+// 검수 서비스가 쓰는 Prisma 호출만 구현한 메모리 DB, 트랜잭션 실패 시 자기 변경만 되돌림
+class MemoryDb {
+  readonly task: Row = {
+    id: TASK, documentId: DOC, priority: 0, reasons: ['R-01', 'LOW_CONFIDENCE'], snapshot: SNAPSHOT, corrections: [],
+    status: 'OPEN', version: 0, assignedTo: null, createdAt: new Date('2026-12-24T00:00:00Z'),
+  };
+  readonly doc: Row = {
+    id: DOC, claimId: uuid(300), type: 'CLAIM_FORM', status: 'NEEDS_REVIEW', fileHash: FILE_HASH,
+    validations: [
+      { ruleId: 'R-01', passed: false, detail: { applicable: true, code: 'TOTAL_MISMATCH', evidence: [] } },
+      { ruleId: 'R-05', passed: true, detail: { applicable: true, code: null, evidence: [] } },
+      { ruleId: 'R-09', passed: true, detail: { applicable: false, code: null, evidence: [] } },
+    ],
+  };
+  decisions: Row[] = [];
+  audits: Row[] = [];
+  failAudit = false;
+  // 지정한 수의 조회가 모일 때까지 응답을 미뤄 같은 version을 읽게 함
+  private gate: { left: number; open: () => void; opened: Promise<void> } | null = null;
+
+  holdReads(count: number): void {
+    let open: () => void = () => undefined;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    this.gate = { left: count, open, opened };
+  }
+
+  client(undo: (() => void)[] = []) {
+    const update = (row: Row, data: Row) => {
+      const before = { ...row };
+      for (const [key, value] of Object.entries(data)) {
+        row[key] = key === 'version' ? (row.version as number) + 1 : value;
+      }
+      undo.push(() => Object.assign(row, before));
+      return { count: 1 };
+    };
+    const append = (list: Row[], data: Row) => {
+      list.push(data);
+      undo.push(() => void list.splice(list.indexOf(data), 1));
+      return Promise.resolve(data);
+    };
+    const isOpen = () => this.task.status !== 'DONE' && this.doc.status === 'NEEDS_REVIEW';
+    const read = () => ({ ...this.task, document: { ...this.doc } });
+    return {
+      user: { findUnique: ({ where }: { where: { id: string } }) => Promise.resolve(USERS.find((user) => user.id === where.id) ?? null) },
+      reviewTask: {
+        count: () => Promise.resolve(isOpen() ? 1 : 0),
+        findMany: () => Promise.resolve(isOpen() ? [read()] : []),
+        findUnique: async ({ where }: { where: { id: string } }) => {
+          const row = where.id === TASK ? read() : null;
+          const gate = this.gate;
+          if (gate !== null && gate.left > 0) {
+            gate.left--;
+            if (gate.left === 0) gate.open();
+            await gate.opened;
+          }
+          return row;
+        },
+        updateMany: ({ where, data }: { where: { version: number }; data: Row }) =>
+          Promise.resolve(this.task.version === where.version && this.task.status !== 'DONE' ? update(this.task, data) : { count: 0 }),
+      },
+      document: {
+        updateMany: ({ where, data }: { where: { status: string }; data: Row }) => Promise.resolve(this.doc.status === where.status ? update(this.doc, data) : { count: 0 }),
+      },
+      decision: { create: ({ data }: { data: Row }) => append(this.decisions, data) },
+      auditLog: { create: ({ data }: { data: Row }) => (this.failAudit ? Promise.reject(new Error('감사 로그 저장 실패')) : append(this.audits, data)) },
+    };
+  }
+
+  prisma() {
+    return {
+      ...this.client(),
+      $transaction: async (run: (tx: unknown) => Promise<unknown>) => {
+        const undo: (() => void)[] = [];
+        try {
+          return await run(this.client(undo));
+        } catch (error) {
+          for (const revert of undo.reverse()) revert();
+          throw error;
+        }
+      },
+    };
+  }
+}
+
+describe('검수 API', () => {
+  let app: INestApplication;
+  let db: MemoryDb;
+  let base: string;
+
+  beforeEach(async () => {
+    db = new MemoryDb();
+    @Module({
+      imports: [JwtModule.register({ secret: 's'.repeat(48), signOptions: { algorithm: 'HS256', expiresIn: 60 } })],
+      controllers: [ReviewController],
+      providers: [ReviewService, AuditService, { provide: PrismaService, useValue: db.prisma() }, { provide: APP_GUARD, useClass: AccessGuard }],
+    })
+    class ReviewTestModule {}
+    app = await NestFactory.create(ReviewTestModule, { logger: false });
+    await app.listen(0, '127.0.0.1');
+    base = `${await app.getUrl()}/review/tasks`;
+  });
+
+  afterEach(() => app.close());
+
+  async function call(userId: string | null, method: string, path = '', body?: unknown) {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (userId !== null) headers.authorization = `Bearer ${await app.get(JwtService).signAsync({ sub: userId })}`;
+    const response = await fetch(`${base}${path}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  }
+  const change = (action: string, body: unknown, userId = REVIEWER) => call(userId, 'POST', `/${TASK}/${action}`, body);
+
+  describe('권한', () => {
+    const routes: [string, string, unknown?][] = [
+      ['GET', ''],
+      ['GET', `/${TASK}`],
+      ['POST', `/${TASK}/corrections`, { version: 0, corrections: [{ field: 'claimAmount', amount: 1 }] }],
+      ['POST', `/${TASK}/approve`, { version: 0 }],
+      ['POST', `/${TASK}/reject`, { version: 0, note: '사유' }],
+    ];
+
+    it.each(routes)('%s %s: 로그인 없으면 401, 업로더와 관리자는 403이고 아무것도 바뀌지 않는다', async (method, path, body) => {
+      expect((await call(null, method, path, body)).status).toBe(401);
+      expect((await call(UPLOADER, method, path, body)).status).toBe(403);
+      expect((await call(ADMIN, method, path, body)).status).toBe(403);
+      expect(db.task).toMatchObject({ status: 'OPEN', version: 0 });
+      expect(db.doc.status).toBe('NEEDS_REVIEW');
+      expect([...db.decisions, ...db.audits]).toEqual([]);
+    });
+  });
+
+  it('목록은 미결 작업의 사유와 신뢰도, version을 돌려준다', async () => {
+    const { status, body } = await call(REVIEWER, 'GET', '?limit=10');
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ total: 1, items: [{ id: TASK, reasons: ['R-01', 'LOW_CONFIDENCE'], documentConfidence: 0.5, version: 0 }] });
+    expect((await call(REVIEWER, 'GET', '?limit=0')).status).toBe(400);
+  });
+
+  it('상세는 필드별 신뢰도와 규칙의 통과, 위반, 판정 불가를 구분한다', async () => {
+    const { status, body } = await call(REVIEWER, 'GET', `/${TASK}`);
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ threshold: 0.8, reasons: ['R-01', 'LOW_CONFIDENCE'], rulesOutdated: false });
+    expect(body.fields).toContainEqual({ field: 'claimant', value: '홍길순', confidence: 0.5, source: 'pending', belowThreshold: true, formatViolation: false });
+    expect((body.rules as Row[]).map((rule) => [rule.ruleId, rule.outcome, rule.code])).toEqual([
+      ['R-01', 'VIOLATED', 'TOTAL_MISMATCH'],
+      ['R-05', 'PASSED', null],
+      ['R-09', 'NOT_APPLICABLE', null],
+    ]);
+    expect((await call(REVIEWER, 'GET', `/${uuid(999)}`)).status).toBe(404);
+  });
+
+  it('분류 실패 작업은 빈 필드로 조회되고 금액 수정은 400', async () => {
+    db.task.snapshot = null;
+    expect((await call(REVIEWER, 'GET', `/${TASK}`)).body).toMatchObject({ fields: [], threshold: null });
+    expect((await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 1 }] })).status).toBe(400);
+  });
+
+  it('금액을 수정하면 원본은 그대로 두고 수정값과 version만 바꾼다', async () => {
+    const result = await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 50_321 }] });
+    expect(result).toMatchObject({ status: 200, body: { status: 'IN_PROGRESS', documentStatus: 'NEEDS_REVIEW', version: 1 } });
+    expect(db.task).toMatchObject({ snapshot: SNAPSHOT, corrections: [{ field: 'claimAmount', amount: 50_321 }], assignedTo: REVIEWER });
+    expect(db.decisions).toMatchObject([{ action: 'CORRECT_AMOUNT', decidedBy: REVIEWER }]);
+    expect((await call(REVIEWER, 'GET', `/${TASK}`)).body.rulesOutdated).toBe(true);
+  });
+
+  it('금액이 아닌 필드, 이 문서에 없는 필드, 잘못된 금액은 400', async () => {
+    for (const correction of [{ field: 'claimant', amount: 1 }, { field: 'paidAmount', amount: 1 }, { field: 'items', itemIndex: 0, amount: 1 }, { field: 'claimAmount', amount: -1 }]) {
+      expect((await change('corrections', { version: 0, corrections: [correction] })).status).toBe(400);
+    }
+    expect((await change('reject', { version: 0 })).status).toBe(400);
+    expect(db.task.version).toBe(0);
+  });
+
+  it.each([
+    ['approve', 'APPROVED', 'APPROVE'],
+    ['reject', 'REJECTED', 'REJECT'],
+  ])('%s 뒤에는 최신 version으로도 다시 승인, 반려, 수정할 수 없다', async (action, documentStatus, decision) => {
+    expect(await change(action, { version: 0, note: '확인' })).toMatchObject({ status: 200, body: { status: 'DONE', documentStatus, version: 1 } });
+    for (const [again, extra] of [['approve', {}], ['reject', { note: '사유' }], ['corrections', { corrections: [{ field: 'claimAmount', amount: 1 }] }]] as const) {
+      for (const version of [0, 1]) {
+        expect(await change(again, { version, ...extra }, REVIEWER2)).toMatchObject({ status: 409, body: { code: 'ALREADY_DECIDED' } });
+      }
+    }
+    expect(db.doc.status).toBe(documentStatus);
+    expect(db.decisions).toMatchObject([{ action: decision, decidedBy: REVIEWER }]);
+    expect((await call(REVIEWER, 'GET')).body.total).toBe(0);
+  });
+
+  it('같은 version을 읽은 동시 승인은 하나만 성공한다', async () => {
+    db.holdReads(2);
+    const results = await Promise.all([change('approve', { version: 0 }), change('approve', { version: 0 }, REVIEWER2)]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect(results.find((result) => result.status === 409)?.body.code).toBe('ALREADY_DECIDED');
+    expect(db.decisions).toHaveLength(1);
+    expect(db.audits).toHaveLength(1);
+    expect(db.task.version).toBe(1);
+  });
+
+  it('같은 version을 읽은 동시 수정은 하나만 저장되고 나머지는 VERSION_CONFLICT', async () => {
+    db.holdReads(2);
+    const results = await Promise.all([
+      change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 111 }] }),
+      change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 222 }] }, REVIEWER2),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect(results.find((result) => result.status === 409)?.body.code).toBe('VERSION_CONFLICT');
+    expect(db.task.corrections).toHaveLength(1);
+    expect(db.decisions).toHaveLength(1);
+  });
+
+  it('다른 검수자가 수정한 뒤 이전 version으로 승인하면 409', async () => {
+    await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 111 }] }, REVIEWER2);
+    expect(await change('approve', { version: 0 })).toMatchObject({ status: 409, body: { code: 'VERSION_CONFLICT' } });
+    expect(db.doc.status).toBe('NEEDS_REVIEW');
+    expect((await change('approve', { version: 1 })).status).toBe(200);
+  });
+
+  it('모든 행위를 사용자 주체로 남기고 필드 값, 금액, 메모는 넣지 않는다', async () => {
+    await call(REVIEWER, 'GET', `/${TASK}`);
+    await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 50_321 }] });
+    await change('approve', { version: 1, note: '홍길순 본인 확인' });
+
+    expect(db.audits.map((log) => log.action)).toEqual(['REVIEW_VIEWED', 'REVIEW_CORRECTED', 'REVIEW_APPROVED']);
+    for (const log of db.audits) {
+      expect(log).toMatchObject({ actor: REVIEWER, documentId: DOC, inputHash: FILE_HASH, model: 'mock-small', promptVersion: 'extract-v1' });
+    }
+    expect(db.audits[1]?.result).toEqual({ taskId: TASK, fromVersion: 0, version: 1, fields: ['claimAmount'] });
+    expect(db.audits[2]?.result).toEqual({
+      taskId: TASK, fromVersion: 1, version: 2, from: 'NEEDS_REVIEW', to: 'APPROVED', corrected: ['claimAmount'], violatedRules: ['R-01'], hasNote: true,
+    });
+    const logged = JSON.stringify(db.audits);
+    for (const secret of ['홍길순', '48123', '50321', '2026-10-07', '본인 확인']) expect(logged).not.toContain(secret);
+  });
+
+  it('감사 로그를 남기지 못하면 승인도 되돌린다', async () => {
+    db.failAudit = true;
+    expect((await change('approve', { version: 0 })).status).toBe(500);
+    expect(db.task).toMatchObject({ status: 'OPEN', version: 0 });
+    expect(db.doc.status).toBe('NEEDS_REVIEW');
+    expect(db.decisions).toEqual([]);
+  });
+});
