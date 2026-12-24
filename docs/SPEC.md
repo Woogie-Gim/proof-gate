@@ -783,7 +783,7 @@ claim 지표 (핵심 필드 기준, 6.5)
 - insert가 유니크 제약에 걸리면(동시 실행) 행을 다시 읽어 위 표대로 판단합니다.
 - 같은 파일을 다른 문서로 다시 올리면 내용 단계는 원 문서의 행을 재사용하므로 모델을 다시 부르지 않고 새 행도 생기지 않습니다. 회차별 extractions 행도 원 문서에만 있고, 새 문서는 단계 result의 추출값을 씁니다. 문서 단계는 새 문서마다 실행합니다.
 - 이미 끝난 문서의 잡을 다시 등록하면 모든 단계가 `STEP_REUSED`로 지나가고 attempts는 바뀌지 않습니다.
-- 감사 로그: 단계 전이마다 actor `system`으로 `STEP_STARTED`, `STEP_SUCCEEDED`, `STEP_FAILED`, `STEP_REUSED`, `STATUS_CHANGED`를 기록합니다. 모델 단계는 model과 prompt_version을, 모든 단계는 input_hash에 file_hash를 남깁니다.
+- 감사 로그: 단계 전이마다 actor `system`으로 `STEP_STARTED`, `STEP_SUCCEEDED`, `STEP_FAILED`, `STEP_REUSED`, `STATUS_CHANGED`를 기록합니다. 모델 단계는 model과 prompt_version을, 모든 단계는 input_hash에 file_hash를 남깁니다. `STEP_SUCCEEDED`의 result에는 단계별 허용 목록(`apps/api/src/pipeline/audit-summary.ts`)에 있는 요약만 넣습니다. 상태, 신뢰도, 필드 이름, 규칙 ID와 세부 사유 code는 남기고 추출값, 판정 값, 규칙 근거와 형식 오류 원문은 남기지 않습니다. 전체 결과는 result.stepId로 pipeline_steps에서 찾습니다.
 
 ### 7.3 모의 LLM 제공자
 

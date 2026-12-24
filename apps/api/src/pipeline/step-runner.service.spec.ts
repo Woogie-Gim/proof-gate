@@ -84,6 +84,8 @@ describe('StepRunnerService JUDGE 캐시', () => {
     expect(steps.rows[0]?.contentHash).toBe(contentKey('JUDGE', FILE_HASH, OPUS));
     expect(audits.at(-1)).toMatchObject({ action: 'STEP_REUSED', inputHash: FILE_HASH, model: 'claude-opus-5-5', promptVersion: 'judge-v1' });
     expect(audits.every((entry) => !('upstreamKey' in entry))).toBe(true);
+    expect(audits.map((entry) => entry.action)).toContain('STEP_SUCCEEDED');
+    expect(JSON.stringify(audits)).not.toContain('온울내과의원');
   });
 
   it('판정 모델이나 프롬프트 버전이 바뀌면 다시 호출한다', async () => {

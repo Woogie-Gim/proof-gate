@@ -4,6 +4,7 @@ import { AuditService } from '../audit/audit.service';
 import { Prisma } from '../generated/prisma/client';
 import type { PipelineStepName } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
+import { auditSummary } from './audit-summary';
 import { contentKey, type StepModel } from './content-key';
 import { decideStep } from './step-policy';
 
@@ -108,7 +109,7 @@ export class StepRunnerService {
         where: { id: row.id },
         data: { status: 'SUCCEEDED', result, finishedAt: new Date() },
       });
-      await this.audit.log({ ...auditBase, action: 'STEP_SUCCEEDED', result: { step, stepId: row.id, attempts: row.attempts, output: result } });
+      await this.audit.log({ ...auditBase, action: 'STEP_SUCCEEDED', result: { step, stepId: row.id, attempts: row.attempts, summary: auditSummary(step, result) } });
       return { result, reused: false };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
