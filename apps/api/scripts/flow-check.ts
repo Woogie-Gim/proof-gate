@@ -310,6 +310,17 @@ async function duplicateChecks(original: SetOutcome | undefined): Promise<void> 
   check((await prisma.auditLog.count({ where: { action: 'STEP_STARTED' } })) === startedBefore, '새로 실행된 단계 0건');
   check((await attemptsOf()) === attemptsBefore, `attempts 합계 그대로 ${attemptsBefore}`);
   check(after.status === doc.status, `문서 상태 그대로 ${after.status}`);
+
+  // 검수 재판정은 반려된 청구를 R-03 비교에서 빼지만 자동 분기는 그대로 검수로 보냄 (SPEC 4.1)
+  console.log('\n--- 중복 확인: 앞선 청구를 모두 반려한 뒤 재제출 ---');
+  await prisma.document.updateMany({ where: { claimId: { in: [original.claimId, claimId] } }, data: { status: 'REJECTED' } });
+  const resubmittedId = await upload(original.input);
+  await waitForFinal([resubmittedId]);
+  const resubmitted = await collect(original.input, resubmittedId);
+  check(
+    resubmitted.documents.every((item) => item.status === 'NEEDS_REVIEW' && (item.type === '-' || item.reasons.includes('R-03'))),
+    `반려된 청구의 재제출은 자동 승인되지 않고 NEEDS_REVIEW, 사유 R-03 (${reasonsOf(resubmitted)})`,
+  );
 }
 
 async function main(): Promise<void> {
