@@ -74,19 +74,29 @@ function snapshotOf(fields: ExtractedDocument): ReviewSnapshot {
   };
 }
 
+interface CheckFile {
+  fields: ExtractedDocument;
+  fileHash: string;
+}
+
+function newFiles(claimAmount: number): CheckFile[] {
+  return claimFields(claimAmount).map((fields) => ({ fields, fileHash: randomBytes(32).toString('hex') }));
+}
+
 interface CheckTask {
   taskId: string;
   documentId: string;
 }
 
 // 세 서류가 모두 검수 대기인 claim, 순서는 청구서, 세부내역서, 영수증
-async function createClaim(claimAmount = 30_000): Promise<[CheckTask, CheckTask, CheckTask]> {
+// files를 주면 같은 파일을 다시 낸 청구
+async function createClaim(claimAmount = 30_000, files = newFiles(claimAmount)): Promise<[CheckTask, CheckTask, CheckTask]> {
   const claim = await prisma.claim.create({ data: {} });
   claimIds.push(claim.id);
   const tasks: CheckTask[] = [];
-  for (const fields of claimFields(claimAmount)) {
+  for (const { fields, fileHash } of files) {
     const doc = await prisma.document.create({
-      data: { claimId: claim.id, type: fields.type, status: 'NEEDS_REVIEW', fileHash: randomBytes(32).toString('hex'), s3Key: 'review-check' },
+      data: { claimId: claim.id, type: fields.type, status: 'NEEDS_REVIEW', fileHash, s3Key: 'review-check' },
     });
     await prisma.pipelineStep.create({ data: { documentId: doc.id, step: 'VALIDATE', status: 'SUCCEEDED', result: { violations: [], checks: [], fields } } });
     await prisma.validation.create({ data: { documentId: doc.id, ruleId: 'R-09', passed: true, detail: { applicable: false, code: null, evidence: [] } } });
@@ -154,6 +164,7 @@ async function run(): Promise<void> {
   await checkParallel(reviewer, '승인', 'approve', () => ({ version: 0 }), 'ALREADY_DECIDED');
   await checkParallel(reviewer, '수정', 'corrections', (index) => ({ version: 0, corrections: [{ field: 'claimAmount', value: 1000 + index }] }), 'VERSION_CONFLICT');
   await checkRevalidation(reviewer);
+  await checkResubmission(reviewer);
 }
 
 // 수정 후 재판정, 한도 초과 승인, 같은 claim의 서류 두 건 동시 처리
@@ -186,6 +197,22 @@ async function checkRevalidation(token: string): Promise<void> {
     if (fixLog === null || (approveLog !== null && approveLog.id > fixLog.id)) inconsistent++;
   }
   check(inconsistent === 0, `같은 청구의 수정과 승인 동시 ${PARALLEL}회 -> 위반을 놓친 승인 ${inconsistent}건`);
+}
+
+// 반려 전에는 같은 파일이 중복, 전 서류 반려 뒤에는 재제출 승인, 승인 뒤 또 내면 다시 중복
+async function checkResubmission(token: string): Promise<void> {
+  const files = newFiles(30_000);
+  const first = await createClaim(30_000, files);
+  const second = await createClaim(30_000, files);
+  const approve = (task: CheckTask) => call(token, 'POST', `/review/tasks/${task.taskId}/approve`, { version: 0 });
+  const duplicated = await approve(second[0]);
+  check(duplicated.status === 409 && JSON.stringify(duplicated.body.rules) === '["R-03"]', '앞선 청구가 검수 중 -> 재제출 409 R-03');
+  for (const task of first) await call(token, 'POST', `/review/tasks/${task.taskId}/reject`, { version: 0, note: '확인용 반려' });
+  const results = [];
+  for (const task of second) results.push((await approve(task)).status);
+  check(results.join() === '200,200,200', `앞선 청구 반려 뒤 같은 파일 재제출 승인 -> ${results.join()}`);
+  const [third] = await createClaim(30_000, files);
+  check((await approve(third)).status === 409, '승인된 청구를 또 제출 -> 409');
 }
 
 // 같은 version으로 동시에 보낸 요청 중 하나만 성공하고 기록도 1건씩만 남는지 확인

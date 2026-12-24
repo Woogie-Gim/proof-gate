@@ -30,6 +30,13 @@ export interface ClaimEvaluation {
 
 const PROCESSING: readonly DocumentStatus[] = ['UPLOADED', 'MASKED', 'CLASSIFIED', 'EXTRACTED', 'VALIDATED'];
 
+const FINAL: readonly DocumentStatus[] = ['AUTO_APPROVED', 'APPROVED', 'REJECTED', 'POSTED'];
+
+// 모든 문서의 결정이 끝났고 하나라도 반려된 청구, 재제출할 수 있어 R-03 비교에서 뺌 (SPEC 4.1)
+export function isRejectedClaim(statuses: readonly DocumentStatus[]): boolean {
+  return statuses.includes('REJECTED') && statuses.every((status) => FINAL.includes(status));
+}
+
 // VALIDATE 결과 중 재판정에 쓰는 값, 이 항목이 없던 때의 행은 undefined
 const validatedValuesSchema = z.object({ fields: extractedDocumentSchema.nullable().optional() });
 const duplicateDetailSchema = z.object({ duplicateOf: z.array(z.string()) });
@@ -89,14 +96,15 @@ export class ClaimRevalidationService {
       throw this.unavailable();
     }
 
-    const priorRows = await tx.document.findMany({
+    const priorCandidates = await tx.document.findMany({
       where: {
         claim: { createdAt: { lt: claim.createdAt } },
         OR: [{ fileHash: { in: rows.map((row) => row.fileHash) } }, { type: { in: [...REQUIRED_TYPES] } }],
       },
-      include: documentInclude,
-      orderBy: { createdAt: 'asc' },
+      include: { ...documentInclude, claim: { select: { documents: { select: { status: true } } } } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
+    const priorRows = priorCandidates.filter((row) => !isRejectedClaim(row.claim.documents.map((doc) => doc.status)));
     const unreadable = new Set<string>();
     const priorDocuments = priorRows.map((row): RuleDocument => {
       const doc = toRuleDocument(row);

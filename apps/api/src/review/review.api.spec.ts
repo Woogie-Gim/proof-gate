@@ -104,6 +104,7 @@ class MemoryDb {
     const read = () => ({ ...this.task, document: { ...this.doc } });
     const include = (doc: OtherDoc): Row => ({
       ...doc,
+      claim: { documents: this.priors.filter((prior) => prior.claimId === doc.claimId).map(({ status }) => ({ status })) },
       pipelineSteps: [{ result: doc.fields === undefined ? {} : { fields: doc.fields } }],
       reviewTasks: [{ corrections: doc.corrections }],
       validations: doc.duplicateOf === undefined ? [] : [{ detail: { duplicateOf: doc.duplicateOf } }],
@@ -366,6 +367,33 @@ describe('검수 API', () => {
       expect((await fix(0, 'claimDate', '2026-10-08')).body.violatedRules).toEqual([]);
       for (const doc of db.priors.slice(0, 1)) doc.corrections = [{ field: 'claimAmount', value: 48_123 }];
       expect(await change('approve', { version: 1 })).toMatchObject({ status: 409, body: { rules: ['R-03'] } });
+    });
+
+    describe('반려된 청구의 재제출', () => {
+      const rejectedPriors = () => {
+        const form = { ...other(401, PRIOR_CLAIM, SNAPSHOT.fields as ExtractedDocument), status: 'REJECTED', fileHash: FILE_HASH };
+        return [form, { ...other(402, PRIOR_CLAIM, billOf(48_123)), status: 'APPROVED' }];
+      };
+
+      it('같은 파일과 같은 핵심 필드로 다시 내도 확인 처리 없이 승인된다', async () => {
+        db.priors = rejectedPriors();
+        db.doc.validations = [{ ruleId: 'R-03', passed: false, detail: { applicable: true, code: 'SAME_FILE', evidence: [], duplicateOf: [PRIOR_CLAIM] } }];
+        expect((await call(REVIEWER, 'GET', `/${TASK}`)).body.blockingRules).toEqual([]);
+        expect(await change('approve', { version: 0 })).toMatchObject({ status: 200, body: { violatedRules: [] } });
+        expect(db.doc.validations).toContainEqual(expect.objectContaining({ ruleId: 'R-03', passed: true }));
+      });
+
+      it('앞선 청구에 아직 결정하지 않은 서류가 있으면 중복으로 본다', async () => {
+        db.priors = rejectedPriors();
+        for (const doc of db.priors.slice(1)) doc.status = 'NEEDS_REVIEW';
+        expect(await change('approve', { version: 0 })).toMatchObject({ status: 409, body: { rules: ['R-03'] } });
+      });
+
+      it('반려 뒤 이미 승인된 재제출이 있으면 또 낸 청구는 중복으로 본다', async () => {
+        const approved = { ...other(501, uuid(302), SNAPSHOT.fields as ExtractedDocument), status: 'APPROVED', fileHash: FILE_HASH };
+        db.priors = [...rejectedPriors(), approved];
+        expect(await change('approve', { version: 0 })).toMatchObject({ status: 409, body: { rules: ['R-03'] } });
+      });
     });
 
     it('처리 중인 서류가 있거나 재판정 값이 없으면 승인하지 않는다', async () => {
