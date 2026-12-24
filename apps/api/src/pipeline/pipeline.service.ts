@@ -30,6 +30,7 @@ import { measureImageQuality, qualityResultSchema } from '../quality/measure-ima
 import { QUALITY_CONFIG } from '../quality/quality.module';
 import { type QualityConfig, unknownQualityScore } from '../quality/quality-score';
 import { PipelineQueueService } from '../queue/pipeline-queue.service';
+import { buildReviewSnapshot, type ReviewSnapshot } from '../review/review-snapshot';
 import { classifyOutcome } from '../routing/classify-outcome';
 import { decideRoute } from '../routing/decide-route';
 import { REQUIRED_TYPES } from '../rules/r02-required-documents';
@@ -379,7 +380,11 @@ export class PipelineService {
         threshold,
       });
       if (decision.route === 'NEEDS_REVIEW') {
-        await this.ensureReviewTask(doc.id, decision.reasons);
+        await this.ensureReviewTask(
+          doc.id,
+          decision.reasons,
+          buildReviewSnapshot(extract, { threshold, confidenceVersion: this.confidence.version, ...this.stepModel('EXTRACT') }),
+        );
       }
       return {
         ...decision,
@@ -394,10 +399,10 @@ export class PipelineService {
   }
 
   // 문서당 검수 작업 1건, 재실행해도 새로 만들지 않음
-  private async ensureReviewTask(documentId: string, reasons: string[]): Promise<void> {
+  private async ensureReviewTask(documentId: string, reasons: string[], snapshot?: ReviewSnapshot): Promise<void> {
     const existing = await this.prisma.reviewTask.findFirst({ where: { documentId } });
     if (existing === null) {
-      await this.prisma.reviewTask.create({ data: { documentId, reasons, priority: 0 } });
+      await this.prisma.reviewTask.create({ data: { documentId, reasons, priority: 0, ...(snapshot === undefined ? {} : { snapshot }) } });
     }
   }
 

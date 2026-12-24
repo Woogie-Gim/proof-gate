@@ -1,0 +1,257 @@
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { z } from 'zod';
+import { AuditService, type ReviewAuditAction } from '../audit/audit.service';
+import type { AuthUser } from '../auth/access';
+import type { Prisma } from '../generated/prisma/client';
+import type { DecisionAction, DocumentStatus, DocumentType, ReviewStatus } from '../generated/prisma/enums';
+import { PrismaService } from '../prisma/prisma.service';
+import { type Correction, correctionPath, correctionSchema, isCorrectable, mergeCorrections } from './corrections';
+import { type ReviewSnapshot, reviewSnapshotSchema } from './review-snapshot';
+import { type RuleResultView, toRuleResult } from './rule-outcome';
+
+const versionSchema = z.int().nonnegative();
+const noteSchema = z.string().trim().min(1).max(1000);
+
+export const listQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().nonnegative().default(0),
+});
+export const correctInputSchema = z.strictObject({ version: versionSchema, corrections: z.array(correctionSchema).min(1).max(100) });
+export const approveInputSchema = z.strictObject({ version: versionSchema, note: noteSchema.optional() });
+export const rejectInputSchema = z.strictObject({ version: versionSchema, note: noteSchema });
+
+export interface ReviewTaskSummary {
+  id: string;
+  documentId: string;
+  claimId: string;
+  documentType: DocumentType | null;
+  status: ReviewStatus;
+  priority: number;
+  reasons: string[];
+  documentConfidence: number | null;
+  assignedTo: string | null;
+  version: number;
+  createdAt: Date;
+}
+
+export interface ReviewFieldView {
+  field: string;
+  value: unknown;
+  confidence: number;
+  source: string;
+  belowThreshold: boolean;
+  formatViolation: boolean;
+}
+
+export interface ReviewTaskDetail extends ReviewTaskSummary {
+  documentStatus: DocumentStatus;
+  threshold: number | null;
+  fields: ReviewFieldView[];
+  corrections: Correction[];
+  rules: RuleResultView[];
+  // 수정 후 규칙을 다시 판정하지 않아 규칙 결과가 수정 전 값 기준이면 true
+  rulesOutdated: boolean;
+}
+
+export interface ReviewChangeResult {
+  id: string;
+  status: ReviewStatus;
+  documentStatus: DocumentStatus;
+  version: number;
+}
+
+const taskInclude = { document: { include: { validations: { orderBy: { ruleId: 'asc' } } } } } as const satisfies Prisma.ReviewTaskInclude;
+type TaskRow = Prisma.ReviewTaskGetPayload<{ include: { document: true } }>;
+type TaskWithRules = Prisma.ReviewTaskGetPayload<{ include: typeof taskInclude }>;
+type Tx = Prisma.TransactionClient;
+
+const reasonsSchema = z.array(z.string());
+const correctionsSchema = z.array(correctionSchema);
+
+function snapshotOf(task: { snapshot: unknown }): ReviewSnapshot | null {
+  return task.snapshot === null ? null : reviewSnapshotSchema.parse(task.snapshot);
+}
+
+function toSummary(task: TaskRow, snapshot: ReviewSnapshot | null): ReviewTaskSummary {
+  return {
+    id: task.id,
+    documentId: task.documentId,
+    claimId: task.document.claimId,
+    documentType: task.document.type,
+    status: task.status,
+    priority: task.priority,
+    reasons: reasonsSchema.parse(task.reasons),
+    documentConfidence: snapshot?.documentConfidence ?? null,
+    assignedTo: task.assignedTo,
+    version: task.version,
+    createdAt: task.createdAt,
+  };
+}
+
+function toFields(snapshot: ReviewSnapshot | null): ReviewFieldView[] {
+  if (snapshot === null) return [];
+  const values = new Map<string, unknown>(Object.entries(snapshot.fields ?? {}));
+  return Object.entries(snapshot.fieldDetails).map(([field, { source, confidence }]) => ({
+    field,
+    value: values.get(field) ?? null,
+    confidence,
+    source,
+    belowThreshold: confidence < snapshot.threshold,
+    formatViolation: snapshot.formatViolations.includes(field),
+  }));
+}
+
+// 검수 목록, 상세, 금액 수정, 승인, 반려 (SPEC 7.11)
+@Injectable()
+export class ReviewService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  // 미결 작업만, 우선순위가 같으면 오래된 순서
+  async list({ limit, offset }: z.infer<typeof listQuerySchema>): Promise<{ total: number; items: ReviewTaskSummary[] }> {
+    const where = { status: { not: 'DONE' }, document: { status: 'NEEDS_REVIEW' } } as const satisfies Prisma.ReviewTaskWhereInput;
+    const [total, tasks] = await Promise.all([
+      this.prisma.reviewTask.count({ where }),
+      this.prisma.reviewTask.findMany({
+        where,
+        include: { document: true },
+        orderBy: [{ priority: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        take: limit,
+        skip: offset,
+      }),
+    ]);
+    return { total, items: tasks.map((task) => toSummary(task, snapshotOf(task))) };
+  }
+
+  async get(id: string, user: AuthUser): Promise<ReviewTaskDetail> {
+    const task = await this.load(this.prisma, id);
+    const snapshot = snapshotOf(task);
+    const corrections = correctionsSchema.parse(task.corrections);
+    await this.record(this.prisma, 'REVIEW_VIEWED', task, user, { version: task.version });
+    return {
+      ...toSummary(task, snapshot),
+      documentStatus: task.document.status,
+      threshold: snapshot?.threshold ?? null,
+      fields: toFields(snapshot),
+      corrections,
+      rules: task.document.validations.map(toRuleResult),
+      rulesOutdated: corrections.length > 0,
+    };
+  }
+
+  // 추출 원본은 그대로 두고 수정값만 저장
+  async correct(id: string, input: z.infer<typeof correctInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
+    return this.prisma.$transaction(async (tx) => {
+      const task = await this.loadOpen(tx, id, input.version);
+      const fields = snapshotOf(task)?.fields ?? null;
+      const invalid = input.corrections.filter((correction) => fields === null || !isCorrectable(fields, correction));
+      if (invalid.length > 0) {
+        throw new BadRequestException(`이 문서에서 수정할 수 없는 필드: ${invalid.map(correctionPath).join(', ')}`);
+      }
+      const corrections = mergeCorrections(correctionsSchema.parse(task.corrections), input.corrections);
+      const version = await this.lock(tx, task, { status: 'IN_PROGRESS', corrections, assignedTo: user.id });
+      await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: 'CORRECT_AMOUNT' } });
+      await this.record(tx, 'REVIEW_CORRECTED', task, user, {
+        fromVersion: task.version,
+        version,
+        fields: [...new Set(input.corrections.map(correctionPath))],
+      });
+      return { id, status: 'IN_PROGRESS', documentStatus: task.document.status, version };
+    });
+  }
+
+  approve(id: string, input: z.infer<typeof approveInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
+    return this.decide(id, input, user, { action: 'APPROVE', to: 'APPROVED', audit: 'REVIEW_APPROVED' });
+  }
+
+  reject(id: string, input: z.infer<typeof rejectInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
+    return this.decide(id, input, user, { action: 'REJECT', to: 'REJECTED', audit: 'REVIEW_REJECTED' });
+  }
+
+  // 작업, 문서, 결정, 감사 로그를 한 트랜잭션으로 묶음
+  private async decide(
+    id: string,
+    input: { version: number; note?: string | undefined },
+    user: AuthUser,
+    decision: { action: DecisionAction; to: 'APPROVED' | 'REJECTED'; audit: ReviewAuditAction },
+  ): Promise<ReviewChangeResult> {
+    return this.prisma.$transaction(async (tx) => {
+      const task = await this.loadOpen(tx, id, input.version);
+      const version = await this.lock(tx, task, { status: 'DONE', assignedTo: user.id });
+      // 검수 대기 문서만 전진, 다른 경로로 상태가 바뀌었으면 전체 롤백
+      const { count } = await tx.document.updateMany({ where: { id: task.documentId, status: 'NEEDS_REVIEW' }, data: { status: decision.to } });
+      if (count !== 1) {
+        throw this.alreadyDecided();
+      }
+      await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: decision.action, note: input.note ?? null } });
+      await this.record(tx, decision.audit, task, user, {
+        fromVersion: task.version,
+        version,
+        from: 'NEEDS_REVIEW',
+        to: decision.to,
+        corrected: correctionsSchema.parse(task.corrections).map(correctionPath),
+        violatedRules: task.document.validations.map(toRuleResult).filter((rule) => rule.outcome === 'VIOLATED').map((rule) => rule.ruleId),
+        hasNote: input.note !== undefined,
+      });
+      return { id, status: 'DONE', documentStatus: decision.to, version };
+    });
+  }
+
+  private async load(client: Pick<Tx, 'reviewTask'>, id: string): Promise<TaskWithRules> {
+    const task = await client.reviewTask.findUnique({ where: { id }, include: taskInclude });
+    if (task === null) {
+      throw new NotFoundException(`검수 작업 없음: ${id}`);
+    }
+    return task;
+  }
+
+  private async loadOpen(tx: Tx, id: string, version: number): Promise<TaskWithRules> {
+    const task = await this.load(tx, id);
+    if (task.status === 'DONE' || task.document.status !== 'NEEDS_REVIEW') {
+      throw this.alreadyDecided();
+    }
+    if (task.version !== version) {
+      throw this.versionConflict();
+    }
+    return task;
+  }
+
+  // 읽은 version 그대로일 때만 갱신, 조회 뒤 다른 요청이 먼저 바꿨으면 409
+  private async lock(tx: Tx, task: TaskWithRules, data: { status: ReviewStatus; assignedTo: string; corrections?: Correction[] }): Promise<number> {
+    const { count } = await tx.reviewTask.updateMany({
+      where: { id: task.id, version: task.version, status: { not: 'DONE' } },
+      data: { ...data, version: { increment: 1 } },
+    });
+    if (count !== 1) {
+      const current = await this.load(tx, task.id);
+      throw current.status === 'DONE' ? this.alreadyDecided() : this.versionConflict();
+    }
+    return task.version + 1;
+  }
+
+  private alreadyDecided(): ConflictException {
+    return new ConflictException({ code: 'ALREADY_DECIDED', message: '이미 처리가 끝난 검수 작업' });
+  }
+
+  private versionConflict(): ConflictException {
+    return new ConflictException({ code: 'VERSION_CONFLICT', message: '다른 검수자가 먼저 변경함, 다시 조회 필요' });
+  }
+
+  // 필드 값, 금액, 메모 내용은 넣지 않음
+  private record(client: Pick<Tx, 'auditLog'>, action: ReviewAuditAction, task: TaskWithRules, user: AuthUser, result: Prisma.InputJsonObject): Promise<void> {
+    const snapshot = snapshotOf(task);
+    return this.audit.log(
+      {
+        actor: user.id,
+        action,
+        documentId: task.documentId,
+        inputHash: task.document.fileHash,
+        ...(snapshot === null ? {} : { model: snapshot.model, promptVersion: snapshot.promptVersion }),
+        result: { taskId: task.id, ...result },
+      },
+      client,
+    );
+  }
+}
