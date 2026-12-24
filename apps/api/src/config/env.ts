@@ -18,6 +18,9 @@ export const envSchema = z.object({
   S3_ACCESS_KEY: z.string().min(1),
   S3_SECRET_KEY: z.string().min(1),
   S3_BUCKET: z.string().min(1),
+  // API 토큰 서명 키, 빈 문자열은 미설정이며 API만 필수 (SPEC 7.11)
+  AUTH_JWT_SECRET: z.preprocess((value) => (value === '' ? undefined : value), z.string().min(32).optional()),
+  AUTH_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(28_800),
   // 모의 응답 기본값 true, 실모델은 명시적으로 false 지정
   MOCK_LLM: z.stringbool().default(true),
   ANTHROPIC_API_KEY: z.string().optional(),

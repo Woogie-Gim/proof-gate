@@ -1,9 +1,11 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { type ClaimSetLabel, claimSetLabelSchema, type DatasetManifest, datasetManifestSchema, DatasetVersionError, manifestMismatches, type SplitManifest, splitManifestSchema } from '@proofgate/eval';
 import type { DocumentType } from '@proofgate/schema';
+import { JwtService } from '@nestjs/jwt';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Queue } from 'bullmq';
 import { z } from 'zod';
@@ -156,10 +158,23 @@ export function assertBuilt(): void {
   }
 }
 
+// 이 실행에서 띄운 API만 받는 임시 서명 키
+const FLOW_JWT_SECRET = randomBytes(48).toString('base64');
+
 export function startProcess(entry: string, env: NodeJS.ProcessEnv): ChildProcess {
-  const child = spawn(process.execPath, [join('dist', entry)], { cwd: API_DIR, env, stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn(process.execPath, [join('dist', entry)], { cwd: API_DIR, env: { ...env, AUTH_JWT_SECRET: FLOW_JWT_SECRET }, stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(`[${entry}] ${chunk.toString()}`));
   return child;
+}
+
+// 업로더 계정을 만들고 토큰 발급, 비밀번호 해시가 형식에 맞지 않아 로그인은 불가
+async function uploaderToken(ctx: FlowContext): Promise<string> {
+  const user = await ctx.prisma.user.upsert({
+    where: { loginId: 'flow-script' },
+    create: { loginId: 'flow-script', name: '흐름 확인 스크립트', role: 'UPLOADER', passwordHash: 'disabled' },
+    update: {},
+  });
+  return new JwtService({ secret: FLOW_JWT_SECRET }).signAsync({ sub: user.id }, { algorithm: 'HS256', expiresIn: 300 });
 }
 
 export async function sleep(ms: number): Promise<void> {
@@ -186,7 +201,7 @@ export async function upload(ctx: FlowContext, set: SetInput): Promise<string> {
   for (const file of set.files) {
     form.append('files', new Blob([new Uint8Array(file.bytes)], { type: 'image/png' }), `${file.docId}.png`);
   }
-  const response = await fetch(`http://localhost:${ctx.port}/documents`, { method: 'POST', body: form });
+  const response = await fetch(`http://localhost:${ctx.port}/documents`, { method: 'POST', body: form, headers: { authorization: `Bearer ${await uploaderToken(ctx)}` } });
   if (!response.ok) {
     throw new Error(`업로드 실패 ${set.label.setId}: ${response.status} ${await response.text()}`);
   }

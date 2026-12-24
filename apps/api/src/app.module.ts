@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { AuthModule } from './auth/auth.module';
 import { AppConfigModule } from './config/config.module';
 import { DocumentsModule } from './documents/documents.module';
 import { HealthController } from './health/health.controller';
@@ -7,7 +8,7 @@ import { StorageModule } from './storage/storage.module';
 
 // HTTP 진입점 루트 모듈
 @Module({
-  imports: [AppConfigModule, PrismaModule, StorageModule, DocumentsModule],
+  imports: [AppConfigModule, PrismaModule, StorageModule, AuthModule, DocumentsModule],
   controllers: [HealthController],
 })
 export class AppModule {}
