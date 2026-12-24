@@ -9,3 +9,6 @@ apps/api/src/generated/
 .env.*
 !.env.example
 packages/eval/out/
+
+# 로컬 DB 백업
+backups/
