@@ -152,13 +152,13 @@ W4 모의 평가(주입 있음, 종류별 0.15)에서 자동 승인된 3건 중 
 
 | 테이블 | 주요 컬럼 |
 | --- | --- |
-| users | id, name, role |
+| users | id, login_id, password_hash, name, role, created_at |
 | claims | id, status, created_at |
 | documents | id, claim_id(FK), type, status, file_hash, s3_key, masked_s3_key, created_at, updated_at |
 | pipeline_steps | id, document_id(FK), step, content_hash, status, result(json), error, attempts, started_at, finished_at, created_at, updated_at |
 | extractions | id, document_id, run_no, fields(json), field_confidence(json), model, prompt_version, created_at |
 | validations | id, document_id, rule_id, passed, detail, created_at |
-| review_tasks | id, document_id, priority, reasons(json), status, assigned_to, created_at, updated_at |
+| review_tasks | id, document_id, priority, reasons(json), snapshot(json), corrections(json), status, version, assigned_to, created_at, updated_at |
 | decisions | id, document_id, decided_by, action, note, created_at |
 | audit_logs | id, actor, action, document_id, model, prompt_version, input_hash, result(json), created_at |
 | llm_calls | id, document_id, step, model, prompt_version, input_tokens, output_tokens, cost_usd, latency_ms, success, created_at |
@@ -191,6 +191,8 @@ claim 단위로 여러 문서를 묶는 claims 테이블을 두고 documents.cla
 | pipeline_steps (document_id, step) | 유니크 | 문서 단위 멱등 키. 청구 세트에 따라 결과가 달라지는 VALIDATE, ROUTE, POST 포함 전 단계 |
 | extractions (document_id, run_no) | 유니크 | 2회 추출의 회차 중복 방지 |
 | validations (document_id, rule_id) | 유니크 | 규칙별 결과 1건 |
+| users.login_id | 유니크 | 로그인 계정 식별 |
+| review_tasks.version | 낙관적 잠금 | 읽은 version과 같을 때만 갱신하고 1 올림. 동시 수정과 중복 승인 차단(7.11) |
 | audit_logs.document_id | 일반 인덱스 | 문서별 감사 로그 조회. 문서 삭제와 무관하게 보존하도록 외래키를 두지 않음 |
 | llm_calls.created_at | 일반 인덱스 | 월 누적 비용 합계(월 상한 확인) |
 | llm_calls.document_id | 일반 인덱스 | 문서별 호출 조회. 평가 스크립트 호출은 문서가 없어 비워 두므로 외래키를 두지 않음 |
@@ -1129,6 +1131,45 @@ seed 42, L2 PNG, 시나리오별 2세트(16세트, 문서 62건)와 R-03 원 세
 - 경계는 합성 열화(6.3)로 정했습니다. 실제 스캔의 조명 불균일, 그림자, 접힘, 컬러 배경, 다른 해상도와 압축에서는 분포가 달라 등급이 어긋날 수 있으므로, 실제 서류나 공개 샘플을 넣으면 다시 측정합니다.
 - 합성 데이터는 잘림이 필드가 없는 여백에서만 일어나도록 만들었으므로(6.3) 여백 지표가 0이 되는 경우(내용이 가장자리에 닿음)를 검증하지 못했습니다.
 - 등급은 열화 단계를 구분하는 값이지 오독 확률을 직접 재는 값이 아닙니다. 오독과의 관계는 실모델 원자료로 따로 확인합니다(6.7 연속 신뢰도).
+
+### 7.11 검수 API와 권한
+
+로그인
+
+- `POST /auth/login`에 login_id와 비밀번호를 보내면 접근 토큰(JWT, HS256)을 돌려줍니다. 서명 키는 `AUTH_JWT_SECRET`(32자 이상), 만료는 `AUTH_TOKEN_TTL_SECONDS`(기본 28800초)입니다. 키가 없으면 API는 기동하지 않습니다. 워커는 토큰을 쓰지 않으므로 키 없이 기동합니다.
+- 비밀번호는 scrypt 해시로만 저장합니다. 없는 계정과 틀린 비밀번호는 같은 401 응답이며, 없는 계정도 해시를 계산해 응답 시간으로 계정 유무가 드러나지 않게 합니다.
+- 토큰에는 사용자 id만 담고 역할은 요청마다 users에서 읽습니다. 역할을 바꾸거나 계정을 지우면 이미 발급한 토큰에도 바로 반영됩니다.
+- 개발용 계정은 `pnpm --filter api seed:dev`로 만듭니다. 비밀번호는 `.env`의 `SEED_UPLOADER_PASSWORD`, `SEED_REVIEWER_PASSWORD`, `SEED_ADMIN_PASSWORD`로 받고 12자 미만이거나 비어 있으면 중단합니다. `NODE_ENV=production`이거나 로컬이 아닌 DB면 실행하지 않습니다.
+
+역할별 접근
+
+| 경로 | 허용 역할 |
+| --- | --- |
+| GET /health, POST /auth/login | 공개 |
+| POST /documents | UPLOADER |
+| GET /documents/:id | UPLOADER, REVIEWER, ADMIN |
+| /review/tasks 전체 | REVIEWER |
+
+- 토큰이 없거나 틀리면 401, 역할이 맞지 않으면 403입니다. 공개 표시도 허용 역할도 없는 경로는 403으로 막아, 새 경로에 권한 선언을 빠뜨려도 열리지 않게 합니다.
+- 관리자는 설정과 감사를 맡고 검수 결정은 하지 않습니다(ARCHITECTURE 5절).
+
+검수 API
+
+| 경로 | 입력 | 동작 |
+| --- | --- | --- |
+| GET /review/tasks | limit(1~100, 기본 50), offset | 미결 검수 작업 목록, priority 내림차순 다음 오래된 순서 |
+| GET /review/tasks/:id | | 필드 값과 신뢰도, 검수 사유, 규칙 결과, 수정 내역, version |
+| POST /review/tasks/:id/corrections | version, corrections[{ field, itemIndex, amount }] | 금액 수정, 작업은 IN_PROGRESS |
+| POST /review/tasks/:id/approve | version, note(선택) | 문서 APPROVED, 작업 DONE |
+| POST /review/tasks/:id/reject | version, note(필수) | 문서 REJECTED, 작업 DONE |
+
+- 필드 신뢰도: ROUTE가 검수 작업을 만들 때 분기에 쓴 값, 필드별 신뢰도와 근거, 문서 신뢰도, 임계값을 review_tasks.snapshot에 남기고 상세 API는 이 값을 보여 줍니다. 모델이나 설정이 나중에 바뀌어도 검수자는 분기 당시의 근거를 봅니다. 분류 실패 문서는 추출값이 없어 snapshot이 비어 있습니다.
+- 규칙 결과: passed와 detail.applicable을 함께 읽어 outcome을 PASSED, VIOLATED, NOT_APPLICABLE로 돌려줍니다. applicable이 true로 확인되지 않은 passed=true는 통과로 보지 않습니다.
+- 수정 대상은 금액입니다(F-06, CORRECT_AMOUNT). 청구서 claimAmount, 세부내역서 total과 items의 항목 금액(itemIndex로 지정), 영수증 paidAmount만 받습니다. 추출 원본은 바꾸지 않고 수정값을 review_tasks.corrections에 따로 두며, 같은 필드를 다시 고치면 마지막 값이 남습니다.
+- 수정해도 규칙을 다시 판정하지 않습니다. 상세 응답의 rulesOutdated가 true면 규칙 결과가 수정 전 값 기준이라는 뜻입니다. 수정값 재판정과 R-03 키 반영은 다음 단계에서 다룹니다.
+- 상태는 앞으로만 이동합니다. 문서는 NEEDS_REVIEW에서만 APPROVED나 REJECTED가 되고, 작업은 OPEN, IN_PROGRESS, DONE 순서로만 바뀝니다.
+- 낙관적 잠금: 변경 요청은 상세에서 읽은 version을 함께 보냅니다. `(id, version, status != DONE)` 조건으로 갱신하면서 version을 1 올리고, 갱신된 행이 없으면 409입니다. 이미 끝난 작업은 ALREADY_DECIDED, 그 밖의 버전 차이는 VERSION_CONFLICT입니다. 작업, 문서, decisions, 감사 로그는 한 트랜잭션으로 묶어 하나라도 실패하면 모두 되돌립니다.
+- 감사 로그: actor에 사용자 id, input_hash에 file_hash, model과 prompt_version에 검수 대상 값을 만든 추출 모델과 버전을 남깁니다. 동작은 REVIEW_VIEWED(상세 조회), REVIEW_CORRECTED, REVIEW_APPROVED, REVIEW_REJECTED입니다. result에는 작업 id, version, 상태 전이, 수정한 필드 이름, 남은 위반 규칙 ID만 넣고 필드 값, 금액, 메모 내용은 넣지 않습니다. 메모는 decisions.note에만 있고 로그에는 유무만 남깁니다.
 
 ## 8. 화면
 
