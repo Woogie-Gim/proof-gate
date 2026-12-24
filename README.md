@@ -83,11 +83,12 @@
 
 ```bash
 pnpm install
-cp .env.example .env
+cp .env.example .env                 # AUTH_JWT_SECRET(32자 이상)과 SEED_*_PASSWORD(12자 이상) 입력
 docker compose up -d                 # Postgres, Redis, SeaweedFS
 pnpm db:generate
 pnpm build:packages
 pnpm --filter api db:migrate
+pnpm --filter api seed:dev           # 개발용 계정 uploader, reviewer, admin
 pnpm --filter api dev                # API
 pnpm --filter api dev:worker         # 큐 워커, 다른 터미널에서 실행
 pnpm run check                       # 타입 검사, 린트, 단위 테스트
