@@ -11,7 +11,7 @@
 | F-03 | 시스템 | 구조화 추출과 필드별 신뢰도 산출 |
 | F-04 | 시스템 | 규칙 검증과 사유 코드 부여 |
 | F-05 | 시스템 | 신뢰도와 한도 기준 자동 승인 또는 검수 큐 분기 |
-| F-06 | 검수자 | 원본과 추출값 비교, 금액과 이름과 날짜 수정, 중복 확인, 보완 요청, 승인, 반려 |
+| F-06 | 검수자 | 원본과 추출값 비교, 금액과 이름과 날짜 수정, 위반 확인 처리(중복 확인 포함), 보완 요청, 승인, 반려 |
 | F-07 | 시스템 | 승인 건 모의 ERP 반영(MCP 도구 호출) |
 | F-08 | 관리자 | 임계값, 자동 승인 한도, 권한 관리 |
 | F-09 | 관리자 | 대시보드(처리율, 검수 대기, 비용, 처리 시간) |
@@ -108,6 +108,8 @@ R-03 중복 청구
 - 통장 사본은 청구마다 같은 파일을 정상적으로 다시 내므로 SAME_FILE 비교에서 뺍니다.
 - 근거에는 이 claim의 문서와 함께 상대 claim_id, document_id를 남깁니다.
 - 앞선 claim에 검수자 수정값이 있으면 수정값으로 비교합니다(7.11).
+- 반려된 청구의 재제출: 검수 재판정(7.11)에서는 반려된 claim을 비교 대상에서 뺍니다. 반려된 claim은 모든 문서의 결정이 끝났고 하나라도 REJECTED인 claim입니다. 일부 문서가 아직 검수 중이면 결과가 정해지지 않았으므로 비교 대상에 남깁니다. 재제출이 승인된 뒤 같은 서류를 또 내면 승인된 claim과 비교되어 다시 중복입니다.
+- 파이프라인의 VALIDATE는 반려된 claim도 비교합니다. 재제출은 R-03 사유로 검수 큐에 가고, 검수자는 확인 처리 없이 승인할 수 있습니다. 사람이 반려한 청구가 다시 내는 것만으로 자동 승인되지 않게 하기 위해서입니다.
 - 한계: 비교 대상은 검증 시점에 추출이 끝난 앞선 claim입니다. 앞선 claim이 아직 처리 중이면 SAME_FIELDS 비교에서 빠지고, 나중에 검증되는 앞선 claim은 뒤 claim을 보지 않습니다. SAME_FILE은 업로드 시점에 기록된 file_hash로 보므로 처리 순서와 무관합니다.
 
 R-04, R-05 설정값
@@ -159,8 +161,8 @@ W4 모의 평가(주입 있음, 종류별 0.15)에서 자동 승인된 3건 중 
 | pipeline_steps | id, document_id(FK), step, content_hash, status, result(json), error, attempts, started_at, finished_at, created_at, updated_at |
 | extractions | id, document_id, run_no, fields(json), field_confidence(json), model, prompt_version, created_at |
 | validations | id, document_id, rule_id, passed, detail, created_at |
-| review_tasks | id, document_id, priority, reasons(json), snapshot(json), corrections(json), status, version, assigned_to, created_at, updated_at |
-| decisions | id, document_id, decided_by, action, note, created_at |
+| review_tasks | id, document_id, priority, reasons(json), snapshot(json), corrections(json), acknowledgements(json), status, version, assigned_to, created_at, updated_at |
+| decisions | id, document_id, decided_by, action, rule_id(확인 처리한 규칙, 그 밖은 비움), note, created_at |
 | audit_logs | id, actor, action, document_id, model, prompt_version, input_hash, result(json), created_at |
 | llm_calls | id, document_id, step, model, prompt_version, input_tokens, output_tokens, cost_usd, latency_ms, success, created_at |
 | settings | key, value(json), updated_at (임계값, 자동 승인 한도) |
@@ -179,7 +181,7 @@ claim 단위로 여러 문서를 묶는 claims 테이블을 두고 documents.cla
 | PipelineStepName | MASK, CLASSIFY, EXTRACT, JUDGE, VALIDATE, ROUTE, POST |
 | StepStatus | RUNNING, SUCCEEDED, FAILED |
 | ReviewStatus | OPEN, IN_PROGRESS, DONE |
-| DecisionAction | APPROVE, REJECT, REQUEST_INFO, CORRECT_FIELD |
+| DecisionAction | APPROVE, REJECT, REQUEST_INFO, CORRECT_FIELD, ACKNOWLEDGE_VIOLATION |
 
 시스템은 사용자 역할이 아니며 감사 로그 actor에 `system`으로 기록합니다. documents.type은 분류 전에는 비어 있습니다.
 
@@ -1162,6 +1164,7 @@ seed 42, L2 PNG, 시나리오별 2세트(16세트, 문서 62건)와 R-03 원 세
 | GET /review/tasks | limit(1~100, 기본 50), offset | 미결 검수 작업 목록, priority 내림차순 다음 오래된 순서 |
 | GET /review/tasks/:id | | 필드 값과 신뢰도, 검수 사유, 규칙 결과, 수정 내역, version |
 | POST /review/tasks/:id/corrections | version, corrections[{ field, value }] | 필드 수정, 작업은 IN_PROGRESS |
+| POST /review/tasks/:id/acknowledgements | version, ruleId, violationKey, note(필수) | 위반 확인 처리, 작업은 IN_PROGRESS |
 | POST /review/tasks/:id/approve | version, note(선택) | 문서 APPROVED, 작업 DONE |
 | POST /review/tasks/:id/reject | version, note(필수) | 문서 REJECTED, 작업 DONE |
 
@@ -1180,29 +1183,36 @@ seed 42, L2 PNG, 시나리오별 2세트(16세트, 문서 62건)와 R-03 원 세
 - 마스킹 계좌번호는 수정 대상이 아닙니다. 검수자가 마스킹되지 않은 번호를 입력하는 경로를 만들지 않습니다. 문서 유형도 수정할 수 없습니다.
 - 추출 원본은 바꾸지 않고 수정값을 review_tasks.corrections에 따로 두며, 같은 필드를 다시 고치면 마지막 값이 남습니다. 두 회차 모두 스키마 위반이라 값이 없는 문서도 유형이 정해졌으면 수정할 수 있고, 분류 실패 문서는 수정할 수 없습니다.
 - 규칙 재판정: 수정할 때와 승인할 때 claim 전체 규칙을 수정값으로 다시 판정하고, 검수 대기 문서의 validations를 갱신합니다. 이미 결정된 문서의 기록과 VALIDATE 단계 결과, review_tasks.reasons(분기 당시 사유)는 바꾸지 않습니다. 추출값은 VALIDATE 단계 결과의 fields를 쓰고, R-03이 비교하는 앞선 claim도 수정값을 반영합니다.
-- 승인 조건: 그 문서에 기록되는 규칙 중 위반이 남으면 409 RULE_VIOLATION과 규칙 ID를 돌려주고 승인하지 않습니다. R-05(자동 승인 한도 초과)는 사람이 확인하라는 뜻이므로 승인할 수 있고, 감사 로그의 violatedRules에 남습니다. 판정 불가는 위반이 아니므로 막지 않습니다. 반려는 규칙과 무관하게 할 수 있습니다.
+- 승인 조건: 그 문서에 기록되는 규칙 중 확인 처리하지 않은 위반이 남으면 409 RULE_VIOLATION과 규칙 ID를 돌려주고 승인하지 않습니다. R-05(자동 승인 한도 초과)는 사람이 확인하라는 뜻이므로 승인할 수 있고, 감사 로그의 violatedRules에 남습니다. 판정 불가는 위반이 아니므로 막지 않습니다(값이 비어 판정하지 못한 경우는 아래 불완전한 문서로 막습니다). 반려는 규칙과 무관하게 할 수 있습니다.
+- 상세 응답의 rules와 blockingRules는 검수 대기 문서면 조회 시점에 다시 판정한 결과이고, 끝난 문서면 저장된 결과입니다.
 - 같은 claim에 분기 전 문서가 있으면 409 CLAIM_IN_PROGRESS, 2026-12-24 이전에 처리해 재판정 값이 없는 문서가 있으면 409 REVALIDATION_UNAVAILABLE로 수정과 승인을 막습니다.
 - 수정과 결정은 claim 행을 잠그고 처리합니다. 한 서류의 수정이 다른 서류의 규칙 결과를 바꾸므로, 같은 claim의 두 서류를 동시에 처리해도 승인이 수정 전 결과를 보고 통과하지 않게 합니다.
-- 정상 청구가 승인되지 못하는 경우 (2026-12-24 점검, 해소 기능은 미구현):
+- 불완전한 문서: 같은 claim에 유형을 분류하지 못한 문서나 값이 빈 문서가 있으면 409 INCOMPLETE_DOCUMENTS와 문서 id, 사유(UNCLASSIFIED, MISSING_FIELDS), 빈 필드 이름을 돌려주고 claim의 모든 문서를 승인하지 않습니다. 필수 값은 유형별 스키마의 전 필드이며 항목 안의 null도 포함합니다. 값이 비면 관련 규칙이 판정 불가라 위반으로 드러나지 않기 때문입니다. 빈 값은 검수자가 채우면 풀리고, 분류 실패 문서는 반려 후 재제출로만 풀립니다. 위반 확인 처리로는 풀리지 않습니다.
+- 위반 확인 처리: 값은 맞지만 규칙에 걸리는 정상 청구를 위해, 검수자가 사유를 적고 위반을 확인하면 그 위반은 승인을 막지 않습니다. 규칙 결과는 VIOLATED로 그대로 둡니다.
+  - 대상은 R-01, R-03, R-04, R-06, R-07, R-08, R-09입니다. R-02는 대상이 아니고 R-05는 확인 없이 승인할 수 있어, 두 규칙은 400입니다. 사유가 없어도 400입니다.
+  - 문서(검수 작업)마다 따로 확인합니다. 한 위반이 여러 문서에 기록되면 문서마다 확인해야 합니다.
+  - 상세 응답의 rules[].violationKey(위반 근거의 해시)를 요청에 함께 보냅니다. 조회한 뒤 위반 내용이 바뀌었으면 409 VIOLATION_CHANGED, 지금 위반이 아니면 409 RULE_NOT_VIOLATED입니다.
+  - 무효: 같은 claim의 어느 문서든 값을 수정하면, 위반과 무관한 필드라도 미결 문서의 확인 처리를 모두 지웁니다. 수정이 없어도 앞선 claim이 바뀌어 위반 근거가 달라지면 키가 맞지 않아 다시 막습니다. 이미 승인한 문서의 상태는 되돌리지 않습니다.
+  - 현재 확인 내용은 review_tasks.acknowledgements에, 지워지지 않는 이력과 사유는 decisions(ACKNOWLEDGE_VIOLATION, rule_id, note)에 남깁니다.
+- 막힌 정상 청구를 푸는 방법:
 
-| 규칙 | 수정으로 풀리는 경우 | 정상이어도 승인할 수 없는 경우 |
+| 규칙 | 수정으로 풀리는 경우 | 확인 처리로 풀리는 경우 |
 | --- | --- | --- |
 | R-01 | 금액이나 항목 오독 | 보상 대상 금액만 청구해 청구 금액이 세부내역 합계보다 작은 청구 |
-| R-02 | 없음 | 분류 실패나 오분류로 유형이 빠지거나 겹친 세트, 영수증을 두 장으로 나눠 낸 세트. 유형 수정과 보완 요청이 없음 |
-| R-03 | 키 필드 오독(SAME_FIELDS) | 반려된 청구의 재제출(SAME_FILE, SAME_FIELDS), 같은 날 같은 의료기관에서 같은 금액으로 두 번 진료받은 청구 |
+| R-02 | 없음 | 대상 아님, 반려 후 서류를 갖춰 재제출 |
+| R-03 | 키 필드 오독(SAME_FIELDS) | 같은 날 같은 의료기관에서 같은 금액으로 두 번 진료받은 청구. 반려된 청구의 재제출은 확인 없이 통과(4.1) |
 | R-04 | 날짜 오독 | 소멸시효 중단처럼 3년이 지나도 인정되는 청구 |
-| R-05 | 막지 않음 | 없음 |
+| R-05 | 막지 않음 | 대상 아님 |
 | R-06 | 이름 오독 | 보호자가 청구인인 미성년자 청구, 개명이나 외국인 이름 표기 차이 |
 | R-07 | 기관명 오독 | 두 서류가 법인명과 상호처럼 다른 이름을 쓰는 청구 |
 | R-08 | 날짜 오독 | 영수증에 진료일 대신 수납일이 적힌 청구 |
 | R-09 | 이름 오독 | 예금주 표기가 다른 청구(외국인 이름, 상호가 붙은 계좌) |
 
-- 공통: 비교하는 두 서류 중 틀린 쪽이 이미 승인되었거나 자동 승인되었으면 그 서류를 고칠 수 없어, 남은 서류의 위반을 풀 수 없습니다.
-- 위 경우 서류와 다른 값을 입력해 규칙을 맞추면 승인은 되지만 기록이 틀려집니다. 사유를 적고 특정 위반을 확인 처리하는 기능(F-06 중복 확인 포함), 문서 유형 수정, 보완 요청이 필요합니다.
-- 반대 방향의 한계: 분류 실패 문서는 기록되는 규칙이 없고, null 필드가 있으면 관련 규칙이 판정 불가이므로 둘 다 규칙으로는 승인을 막지 않습니다.
+- 한계: 문서 유형을 수정하는 기능은 만들지 않습니다. 서류는 맞는데 시스템이 분류에 실패하거나 잘못 분류한 청구는 반려 후 재제출해야 합니다. 같은 파일은 분류 결과를 재사용하므로(7.2) 다시 찍거나 스캔한 파일을 내야 결과가 달라집니다. 영수증을 두 장으로 나눠 낸 청구는 한 파일로 합쳐 다시 내야 합니다.
+- 한계: 비교하는 두 서류 중 틀린 쪽이 이미 승인되었거나 자동 승인되었으면 그 서류의 값은 고칠 수 없습니다. 남은 서류는 위반을 확인 처리해 승인할 수 있지만 승인된 서류의 틀린 값은 그대로 남습니다. 승인된 서류에 빈 값이 있는 경우는 없습니다. 자동 승인과 검수 승인 모두 빈 값이 있으면 막기 때문입니다.
 - 상태는 앞으로만 이동합니다. 문서는 NEEDS_REVIEW에서만 APPROVED나 REJECTED가 되고, 작업은 OPEN, IN_PROGRESS, DONE 순서로만 바뀝니다.
 - 낙관적 잠금: 변경 요청은 상세에서 읽은 version을 함께 보냅니다. `(id, version, status != DONE)` 조건으로 갱신하면서 version을 1 올리고, 갱신된 행이 없으면 409입니다. 이미 끝난 작업은 ALREADY_DECIDED, 그 밖의 버전 차이는 VERSION_CONFLICT입니다. 작업, validations, 문서, decisions, 감사 로그는 한 트랜잭션으로 묶어 하나라도 실패하면 모두 되돌립니다.
-- 감사 로그: actor에 사용자 id, input_hash에 file_hash, model과 prompt_version에 검수 대상 값을 만든 추출 모델과 버전을 남깁니다. 동작은 REVIEW_VIEWED(상세 조회), REVIEW_CORRECTED, REVIEW_APPROVED, REVIEW_REJECTED입니다. result에는 작업 id, version, 상태 전이, 수정한 필드 이름, 남은 위반 규칙 ID만 넣고 필드 값, 금액, 메모 내용은 넣지 않습니다. 메모는 decisions.note에만 있고 로그에는 유무만 남깁니다.
+- 감사 로그: actor에 사용자 id, input_hash에 file_hash, model과 prompt_version에 검수 대상 값을 만든 추출 모델과 버전을 남깁니다. 동작은 REVIEW_VIEWED(상세 조회), REVIEW_CORRECTED, REVIEW_ACKNOWLEDGED, REVIEW_APPROVED, REVIEW_REJECTED입니다. result에는 작업 id, version, 상태 전이, 수정한 필드 이름, 남은 위반 규칙 ID만 넣고 필드 값, 금액, 메모 내용은 넣지 않습니다. 메모는 decisions.note에만 있고 로그에는 유무만 남깁니다. REVIEW_ACKNOWLEDGED에는 작업 id와 규칙 ID만 남기고, 승인 로그의 acknowledgedRules에 확인 처리로 통과한 규칙 ID를 남깁니다.
 
 ## 8. 화면
 
