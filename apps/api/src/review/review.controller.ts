@@ -2,6 +2,7 @@ import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query } fr
 import { type AuthUser, CurrentUser, Roles } from '../auth/access';
 import { parseInput } from '../common/parse-input';
 import {
+  acknowledgeInputSchema,
   approveInputSchema,
   correctInputSchema,
   listQuerySchema,
@@ -32,6 +33,12 @@ export class ReviewController {
   @HttpCode(200)
   correct(@Param('id', new ParseUUIDPipe()) id: string, @Body() body: unknown, @CurrentUser() user: AuthUser): Promise<ReviewChangeResult> {
     return this.review.correct(id, parseInput(correctInputSchema, body), user);
+  }
+
+  @Post(':id/acknowledgements')
+  @HttpCode(200)
+  acknowledge(@Param('id', new ParseUUIDPipe()) id: string, @Body() body: unknown, @CurrentUser() user: AuthUser): Promise<ReviewChangeResult> {
+    return this.review.acknowledge(id, parseInput(acknowledgeInputSchema, body), user);
   }
 
   @Post(':id/approve')

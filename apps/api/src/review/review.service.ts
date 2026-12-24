@@ -7,6 +7,7 @@ import type { DecisionAction, DocumentStatus, DocumentType, ReviewStatus } from 
 import { PrismaService } from '../prisma/prisma.service';
 import { validationData } from '../rules/rule-config';
 import { checksForDocument, violationsOf } from '../rules/rule-engine';
+import { ACKNOWLEDGEABLE_RULES, type Acknowledgement, acknowledgedRulesOf, acknowledgementsSchema, violationKeyOf, violationKeySchema } from './acknowledgements';
 import { blockingRulesOf, type ClaimEvaluation, ClaimRevalidationService } from './claim-revalidation';
 import { type Correction, correctionInputSchema, correctionsSchema, mergeCorrections, parseCorrections } from './corrections';
 import type { IncompleteDocument } from './incomplete-documents';
@@ -21,6 +22,13 @@ export const listQuerySchema = z.object({
   offset: z.coerce.number().int().nonnegative().default(0),
 });
 export const correctInputSchema = z.strictObject({ version: versionSchema, corrections: z.array(correctionInputSchema).min(1).max(20) });
+export const acknowledgeInputSchema = z.strictObject({
+  version: versionSchema,
+  ruleId: z.enum(ACKNOWLEDGEABLE_RULES),
+  // 상세에서 본 위반의 키, 그 뒤 내용이 바뀌었으면 거부
+  violationKey: violationKeySchema,
+  note: noteSchema,
+});
 export const approveInputSchema = z.strictObject({ version: versionSchema, note: noteSchema.optional() });
 export const rejectInputSchema = z.strictObject({ version: versionSchema, note: noteSchema });
 
@@ -50,12 +58,19 @@ export interface ReviewFieldView {
   formatViolation: boolean;
 }
 
+export interface ReviewRuleView extends RuleResultView {
+  // 확인 처리 요청에 보낼 값, 확인 처리할 수 있는 위반이 아니면 null
+  violationKey: string | null;
+  acknowledged: boolean;
+}
+
 export interface ReviewTaskDetail extends ReviewTaskSummary {
   documentStatus: DocumentStatus;
   threshold: number | null;
   fields: ReviewFieldView[];
   corrections: Correction[];
-  rules: RuleResultView[];
+  rules: ReviewRuleView[];
+  acknowledgements: Omit<Acknowledgement, 'violationKey'>[];
   // 남아 있으면 승인할 수 없는 위반 규칙
   blockingRules: string[];
   // 같은 청구에서 분류하지 못했거나 값이 빈 문서, 남아 있으면 승인할 수 없음
@@ -82,6 +97,10 @@ const TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 15_000 };
 
 function violatedIds(rules: readonly RuleResultView[]): string[] {
   return rules.filter((rule) => rule.outcome === 'VIOLATED').map((rule) => rule.ruleId);
+}
+
+function isAcknowledgeable(ruleId: string): boolean {
+  return (ACKNOWLEDGEABLE_RULES as readonly string[]).includes(ruleId);
 }
 
 function snapshotOf(task: { snapshot: unknown }): ReviewSnapshot | null {
@@ -148,9 +167,17 @@ export class ReviewService {
     const snapshot = snapshotOf(task);
     const corrections = correctionsSchema.parse(task.corrections);
     const evaluation = await this.currentEvaluation(task);
-    const rules = evaluation === null
-      ? task.document.validations.map(toRuleResult)
-      : checksForDocument(evaluation.checks, task.documentId).map((check) => toRuleResult({ ruleId: check.ruleId, ...validationData(check) }));
+    const checks = evaluation === null ? null : checksForDocument(evaluation.checks, task.documentId);
+    const acknowledgements = acknowledgementsSchema.parse(task.acknowledgements);
+    // 끝난 문서는 저장된 확인 처리를 그대로 표시
+    const acknowledged = checks === null ? acknowledgements.map((item): string => item.ruleId) : acknowledgedRulesOf(checks, acknowledgements);
+    const rules = checks === null
+      ? task.document.validations.map((row): ReviewRuleView => ({ ...toRuleResult(row), violationKey: null, acknowledged: acknowledged.includes(row.ruleId) }))
+      : checks.map((check): ReviewRuleView => ({
+        ...toRuleResult({ ruleId: check.ruleId, ...validationData(check) }),
+        violationKey: !check.passed && isAcknowledgeable(check.ruleId) ? violationKeyOf(check) : null,
+        acknowledged: acknowledged.includes(check.ruleId),
+      }));
     await this.record(this.prisma, 'REVIEW_VIEWED', task, user, { version: task.version });
     return {
       ...toSummary(task, snapshot),
@@ -159,7 +186,8 @@ export class ReviewService {
       fields: toFields(snapshot, corrections),
       corrections,
       rules,
-      blockingRules: blockingRulesOf(violatedIds(rules)),
+      acknowledgements: acknowledgements.map(({ ruleId, note, acknowledgedBy, acknowledgedAt }) => ({ ruleId, note, acknowledgedBy, acknowledgedAt })),
+      blockingRules: blockingRulesOf(violatedIds(rules), acknowledged),
       incompleteDocuments: evaluation?.incompleteDocuments ?? [],
     };
   }
@@ -185,6 +213,7 @@ export class ReviewService {
       const incoming = parseCorrections(task.document.type, input.corrections);
       const corrections = mergeCorrections(correctionsSchema.parse(task.corrections), incoming);
       const version = await this.lock(tx, task, { status: 'IN_PROGRESS', corrections, assignedTo: user.id });
+      await this.clearAcknowledgements(tx, task.document.claimId);
       const violatedRules = violationsOf(checksForDocument((await this.revalidation.revalidate(tx, task.document.claimId)).checks, task.documentId));
       await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: 'CORRECT_FIELD' } });
       await this.record(tx, 'REVIEW_CORRECTED', task, user, {
@@ -194,6 +223,31 @@ export class ReviewService {
         violatedRules,
       });
       return { id, status: 'IN_PROGRESS', documentStatus: task.document.status, version, violatedRules, blockingRules: blockingRulesOf(violatedRules) };
+    }, TRANSACTION_OPTIONS);
+  }
+
+  // 위반을 사유와 함께 확인 처리, 규칙 결과는 위반으로 남기고 승인만 허용
+  async acknowledge(id: string, input: z.infer<typeof acknowledgeInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
+    return this.prisma.$transaction(async (tx) => {
+      const task = await this.loadOpen(tx, id, input.version);
+      const checks = checksForDocument((await this.revalidation.revalidate(tx, task.document.claimId)).checks, task.documentId);
+      const check = checks.find((item) => item.ruleId === input.ruleId);
+      if (check === undefined || check.passed) {
+        throw new ConflictException({ code: 'RULE_NOT_VIOLATED', message: `지금 위반이 아닌 규칙: ${input.ruleId}` });
+      }
+      if (violationKeyOf(check) !== input.violationKey) {
+        throw new ConflictException({ code: 'VIOLATION_CHANGED', message: '조회한 뒤 위반 내용이 바뀜, 다시 조회 필요' });
+      }
+      const { ruleId, violationKey, note } = input;
+      const acknowledgements: Acknowledgement[] = [
+        ...acknowledgementsSchema.parse(task.acknowledgements).filter((item) => item.ruleId !== ruleId),
+        { ruleId, violationKey, note, acknowledgedBy: user.id, acknowledgedAt: new Date().toISOString() },
+      ];
+      const version = await this.lock(tx, task, { status: 'IN_PROGRESS', acknowledgements, assignedTo: user.id });
+      await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: 'ACKNOWLEDGE_VIOLATION', ruleId, note } });
+      await this.record(tx, 'REVIEW_ACKNOWLEDGED', task, user, { ruleId });
+      const violatedRules = violationsOf(checks);
+      return { id, status: 'IN_PROGRESS', documentStatus: task.document.status, version, violatedRules, blockingRules: blockingRulesOf(violatedRules, acknowledgedRulesOf(checks, acknowledgements)) };
     }, TRANSACTION_OPTIONS);
   }
 
@@ -216,7 +270,9 @@ export class ReviewService {
       const task = await this.loadOpen(tx, id, input.version);
       const version = await this.lock(tx, task, { status: 'DONE', assignedTo: user.id });
       // 다른 서류의 수정이 반영되도록 승인 시점에 다시 판정, 반려는 규칙과 무관
-      const violatedRules = decision.action === 'APPROVE' ? await this.assertApprovable(tx, task) : violatedIds(task.document.validations.map(toRuleResult));
+      const { violatedRules, acknowledgedRules } = decision.action === 'APPROVE'
+        ? await this.assertApprovable(tx, task)
+        : { violatedRules: violatedIds(task.document.validations.map(toRuleResult)), acknowledgedRules: [] };
       // 검수 대기 문서만 전진, 다른 경로로 상태가 바뀌었으면 전체 롤백
       const { count } = await tx.document.updateMany({ where: { id: task.documentId, status: 'NEEDS_REVIEW' }, data: { status: decision.to } });
       if (count !== 1) {
@@ -230,24 +286,32 @@ export class ReviewService {
         to: decision.to,
         corrected: correctionsSchema.parse(task.corrections).map((correction) => correction.field),
         violatedRules,
+        acknowledgedRules,
         hasNote: input.note !== undefined,
       });
-      return { id, status: 'DONE', documentStatus: decision.to, version, violatedRules, blockingRules: blockingRulesOf(violatedRules) };
+      return { id, status: 'DONE', documentStatus: decision.to, version, violatedRules, blockingRules: blockingRulesOf(violatedRules, acknowledgedRules) };
     }, TRANSACTION_OPTIONS);
   }
 
-  // 불완전한 문서나 막는 위반이 있으면 409, 통과하면 승인을 막지 않는 위반 규칙 ID
-  private async assertApprovable(tx: Tx, task: TaskWithRules): Promise<string[]> {
+  // 불완전한 문서나 막는 위반이 있으면 409, 통과하면 남은 위반과 그중 확인 처리한 규칙 ID
+  private async assertApprovable(tx: Tx, task: TaskWithRules): Promise<{ violatedRules: string[]; acknowledgedRules: string[] }> {
     const { checks, incompleteDocuments } = await this.revalidation.revalidate(tx, task.document.claimId);
     if (incompleteDocuments.length > 0) {
       throw new ConflictException({ code: 'INCOMPLETE_DOCUMENTS', message: '분류하지 못했거나 값이 빈 서류가 있어 승인할 수 없음', documents: incompleteDocuments });
     }
-    const violatedRules = violationsOf(checksForDocument(checks, task.documentId));
-    const blockingRules = blockingRulesOf(violatedRules);
+    const documentChecks = checksForDocument(checks, task.documentId);
+    const violatedRules = violationsOf(documentChecks);
+    const acknowledgedRules = acknowledgedRulesOf(documentChecks, acknowledgementsSchema.parse(task.acknowledgements));
+    const blockingRules = blockingRulesOf(violatedRules, acknowledgedRules);
     if (blockingRules.length > 0) {
       throw new ConflictException({ code: 'RULE_VIOLATION', message: `규칙 위반이 남아 승인할 수 없음: ${blockingRules.join(', ')}`, rules: blockingRules });
     }
-    return violatedRules;
+    return { violatedRules, acknowledgedRules };
+  }
+
+  // 값이 바뀌면 같은 claim의 미결 작업에서 확인 처리를 모두 지움, 이력은 decisions에 남음
+  private async clearAcknowledgements(tx: Tx, claimId: string): Promise<void> {
+    await tx.reviewTask.updateMany({ where: { document: { claimId }, status: { not: 'DONE' } }, data: { acknowledgements: [] } });
   }
 
   private async load(client: Pick<Tx, 'reviewTask'>, id: string): Promise<TaskWithRules> {
@@ -272,7 +336,7 @@ export class ReviewService {
   }
 
   // 읽은 version 그대로일 때만 갱신, 조회 뒤 다른 요청이 먼저 바꿨으면 409
-  private async lock(tx: Tx, task: TaskWithRules, data: { status: ReviewStatus; assignedTo: string; corrections?: Correction[] }): Promise<number> {
+  private async lock(tx: Tx, task: TaskWithRules, data: { status: ReviewStatus; assignedTo: string; corrections?: Correction[]; acknowledgements?: Acknowledgement[] }): Promise<number> {
     const { count } = await tx.reviewTask.updateMany({
       where: { id: task.id, version: task.version, status: { not: 'DONE' } },
       data: { ...data, version: { increment: 1 } },

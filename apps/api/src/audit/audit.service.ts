@@ -5,7 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 // 파이프라인 감사 로그 동작, SPEC 7.2
 export type StepAuditAction = 'STEP_STARTED' | 'STEP_SUCCEEDED' | 'STEP_FAILED' | 'STEP_REUSED' | 'STATUS_CHANGED';
 // 검수자 감사 로그 동작, SPEC 7.11
-export type ReviewAuditAction = 'REVIEW_VIEWED' | 'REVIEW_CORRECTED' | 'REVIEW_APPROVED' | 'REVIEW_REJECTED';
+export type ReviewAuditAction = 'REVIEW_VIEWED' | 'REVIEW_CORRECTED' | 'REVIEW_ACKNOWLEDGED' | 'REVIEW_APPROVED' | 'REVIEW_REJECTED';
 export type AuditAction = StepAuditAction | ReviewAuditAction;
 
 export interface AuditEntry {

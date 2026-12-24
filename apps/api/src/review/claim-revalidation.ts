@@ -14,11 +14,11 @@ import { type IncompleteDocument, incompleteDocumentsOf } from './incomplete-doc
 
 type Tx = Prisma.TransactionClient;
 
-// 검수자가 위반을 확인하고 승인할 수 있는 규칙, 한도 초과는 사람이 승인하라는 뜻이라 막지 않음 (SPEC 7.11)
+// 확인 처리 없이 승인할 수 있는 규칙, 한도 초과는 사람이 승인하라는 뜻이라 막지 않음 (SPEC 7.11)
 const ACCEPTABLE_RULES: readonly string[] = ['R-05' satisfies RuleId];
 
-export function blockingRulesOf(violatedRules: readonly string[]): string[] {
-  return violatedRules.filter((ruleId) => !ACCEPTABLE_RULES.includes(ruleId));
+export function blockingRulesOf(violatedRules: readonly string[], acknowledgedRules: readonly string[] = []): string[] {
+  return violatedRules.filter((ruleId) => !ACCEPTABLE_RULES.includes(ruleId) && !acknowledgedRules.includes(ruleId));
 }
 
 export interface ClaimEvaluation {

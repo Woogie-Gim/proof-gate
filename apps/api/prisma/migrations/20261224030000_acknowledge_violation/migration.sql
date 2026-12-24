@@ -1,0 +1,3 @@
+ALTER TYPE "DecisionAction" ADD VALUE 'ACKNOWLEDGE_VIOLATION';
+ALTER TABLE "decisions" ADD COLUMN "rule_id" VARCHAR(16);
+ALTER TABLE "review_tasks" ADD COLUMN "acknowledgements" JSONB NOT NULL DEFAULT '[]';

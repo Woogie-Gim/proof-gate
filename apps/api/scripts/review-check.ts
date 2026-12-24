@@ -165,6 +165,7 @@ async function run(): Promise<void> {
   await checkParallel(reviewer, '수정', 'corrections', (index) => ({ version: 0, corrections: [{ field: 'claimAmount', value: 1000 + index }] }), 'VERSION_CONFLICT');
   await checkRevalidation(reviewer);
   await checkResubmission(reviewer);
+  await checkAcknowledgement(reviewer);
 }
 
 // 수정 후 재판정, 한도 초과 승인, 같은 claim의 서류 두 건 동시 처리
@@ -213,6 +214,48 @@ async function checkResubmission(token: string): Promise<void> {
   check(results.join() === '200,200,200', `앞선 청구 반려 뒤 같은 파일 재제출 승인 -> ${results.join()}`);
   const [third] = await createClaim(30_000, files);
   check((await approve(third)).status === 409, '승인된 청구를 또 제출 -> 409');
+}
+
+// 확인 처리 뒤 승인, 다른 서류의 수정으로 무효, 확인과 수정 동시 처리
+async function checkAcknowledgement(token: string): Promise<void> {
+  const approve = (task: CheckTask, version: number) => call(token, 'POST', `/review/tasks/${task.taskId}/approve`, { version });
+  const correct = (task: CheckTask, field: string, value: unknown) =>
+    call(token, 'POST', `/review/tasks/${task.taskId}/corrections`, { version: 0, corrections: [{ field, value }] });
+  const keyOf = async (task: CheckTask) => {
+    const { body } = await call(token, 'GET', `/review/tasks/${task.taskId}`);
+    return (body.rules as { ruleId: string; violationKey: string | null }[]).find((rule) => rule.ruleId === 'R-01')?.violationKey;
+  };
+  const acknowledge = (task: CheckTask, version: number, violationKey: unknown) =>
+    call(token, 'POST', `/review/tasks/${task.taskId}/acknowledgements`, { version, ruleId: 'R-01', violationKey, note: '확인용 사유' });
+  // 청구 금액이 세부내역 합계보다 작은 청구
+  const partial = () => {
+    const files = newFiles(30_000);
+    for (const { fields } of files) if (fields.type === 'CLAIM_FORM') fields.claimAmount = 20_000;
+    return createClaim(30_000, files);
+  };
+
+  const [form, bill, receipt] = await partial();
+  check((await approve(form, 0)).status === 409, '부분 청구 승인 -> 409');
+  check((await acknowledge(form, 0, await keyOf(form))).status === 200, '사유를 적어 R-01 확인 처리 -> 200');
+  check((await approve(bill, 0)).status === 409, '확인하지 않은 다른 서류 승인 -> 409');
+  await correct(receipt, 'patientName', '확인용');
+  check((await approve(form, 1)).status === 409, '다른 서류 수정 뒤 확인 처리 무효 -> 409');
+  await acknowledge(form, 1, await keyOf(form));
+  check((await approve(form, 2)).status === 200, '다시 확인한 뒤 승인 -> 200');
+  const logs = await prisma.auditLog.findMany({ where: { documentId: form.documentId, action: 'REVIEW_ACKNOWLEDGED' } });
+  const allowed = logs.every((log) => Object.keys(log.result as object).sort().join() === 'ruleId,taskId');
+  const history = await prisma.decision.count({ where: { documentId: form.documentId, action: 'ACKNOWLEDGE_VIOLATION', ruleId: 'R-01' } });
+  check(logs.length === 2 && allowed && history === 2, '확인 처리 감사 로그는 작업 id와 규칙 ID만, 결정 이력 2건');
+
+  // 확인 처리는 수정보다 먼저 처리되면 지워지고, 뒤에 처리되면 키가 달라 거부됨
+  let kept = 0;
+  for (let round = 0; round < PARALLEL; round++) {
+    const [target, sibling] = await partial();
+    const key = await keyOf(target);
+    await Promise.all([acknowledge(target, 0, key), correct(sibling, 'items', [{ name: '진찰료', amount: 29_999 }])]);
+    if ((await approve(target, 0)).status === 200 || (await approve(target, 1)).status === 200) kept++;
+  }
+  check(kept === 0, `확인 처리와 수정 동시 ${PARALLEL}회 -> 낡은 확인으로 승인 ${kept}건`);
 }
 
 // 같은 version으로 동시에 보낸 요청 중 하나만 성공하고 기록도 1건씩만 남는지 확인
