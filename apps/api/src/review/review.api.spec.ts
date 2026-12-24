@@ -156,7 +156,7 @@ describe('검수 API', () => {
     const routes: [string, string, unknown?][] = [
       ['GET', ''],
       ['GET', `/${TASK}`],
-      ['POST', `/${TASK}/corrections`, { version: 0, corrections: [{ field: 'claimAmount', amount: 1 }] }],
+      ['POST', `/${TASK}/corrections`, { version: 0, corrections: [{ field: 'claimAmount', value: 1 }] }],
       ['POST', `/${TASK}/approve`, { version: 0 }],
       ['POST', `/${TASK}/reject`, { version: 0, note: '사유' }],
     ];
@@ -182,7 +182,7 @@ describe('검수 API', () => {
     const { status, body } = await call(REVIEWER, 'GET', `/${TASK}`);
     expect(status).toBe(200);
     expect(body).toMatchObject({ threshold: 0.8, reasons: ['R-01', 'LOW_CONFIDENCE'], rulesOutdated: false });
-    expect(body.fields).toContainEqual({ field: 'claimant', value: '홍길순', confidence: 0.5, source: 'pending', belowThreshold: true, formatViolation: false });
+    expect(body.fields).toContainEqual({ field: 'claimant', value: '홍길순', correctedValue: null, confidence: 0.5, source: 'pending', belowThreshold: true, formatViolation: false });
     expect((body.rules as Row[]).map((rule) => [rule.ruleId, rule.outcome, rule.code])).toEqual([
       ['R-01', 'VIOLATED', 'TOTAL_MISMATCH'],
       ['R-05', 'PASSED', null],
@@ -191,22 +191,23 @@ describe('검수 API', () => {
     expect((await call(REVIEWER, 'GET', `/${uuid(999)}`)).status).toBe(404);
   });
 
-  it('분류 실패 작업은 빈 필드로 조회되고 금액 수정은 400', async () => {
+  it('분류 실패 작업은 빈 필드로 조회되고 수정은 400', async () => {
     db.task.snapshot = null;
+    db.doc.type = null;
     expect((await call(REVIEWER, 'GET', `/${TASK}`)).body).toMatchObject({ fields: [], threshold: null });
-    expect((await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 1 }] })).status).toBe(400);
+    expect((await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', value: 1 }] })).status).toBe(400);
   });
 
   it('금액을 수정하면 원본은 그대로 두고 수정값과 version만 바꾼다', async () => {
-    const result = await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 50_321 }] });
+    const result = await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', value: 50_321 }] });
     expect(result).toMatchObject({ status: 200, body: { status: 'IN_PROGRESS', documentStatus: 'NEEDS_REVIEW', version: 1 } });
-    expect(db.task).toMatchObject({ snapshot: SNAPSHOT, corrections: [{ field: 'claimAmount', amount: 50_321 }], assignedTo: REVIEWER });
-    expect(db.decisions).toMatchObject([{ action: 'CORRECT_AMOUNT', decidedBy: REVIEWER }]);
+    expect(db.task).toMatchObject({ snapshot: SNAPSHOT, corrections: [{ field: 'claimAmount', value: 50_321 }], assignedTo: REVIEWER });
+    expect(db.decisions).toMatchObject([{ action: 'CORRECT_FIELD', decidedBy: REVIEWER }]);
     expect((await call(REVIEWER, 'GET', `/${TASK}`)).body.rulesOutdated).toBe(true);
   });
 
-  it('금액이 아닌 필드, 이 문서에 없는 필드, 잘못된 금액은 400', async () => {
-    for (const correction of [{ field: 'claimant', amount: 1 }, { field: 'paidAmount', amount: 1 }, { field: 'items', itemIndex: 0, amount: 1 }, { field: 'claimAmount', amount: -1 }]) {
+  it('이 문서에 없는 필드, 형식이 틀린 이름, 날짜, 금액은 400', async () => {
+    for (const correction of [{ field: 'claimant', value: ' ' }, { field: 'paidAmount', value: 1 }, { field: 'claimDate', value: '2026-02-30' }, { field: 'claimAmount', value: -1 }]) {
       expect((await change('corrections', { version: 0, corrections: [correction] })).status).toBe(400);
     }
     expect((await change('reject', { version: 0 })).status).toBe(400);
@@ -218,7 +219,7 @@ describe('검수 API', () => {
     ['reject', 'REJECTED', 'REJECT'],
   ])('%s 뒤에는 최신 version으로도 다시 승인, 반려, 수정할 수 없다', async (action, documentStatus, decision) => {
     expect(await change(action, { version: 0, note: '확인' })).toMatchObject({ status: 200, body: { status: 'DONE', documentStatus, version: 1 } });
-    for (const [again, extra] of [['approve', {}], ['reject', { note: '사유' }], ['corrections', { corrections: [{ field: 'claimAmount', amount: 1 }] }]] as const) {
+    for (const [again, extra] of [['approve', {}], ['reject', { note: '사유' }], ['corrections', { corrections: [{ field: 'claimAmount', value: 1 }] }]] as const) {
       for (const version of [0, 1]) {
         expect(await change(again, { version, ...extra }, REVIEWER2)).toMatchObject({ status: 409, body: { code: 'ALREADY_DECIDED' } });
       }
@@ -241,8 +242,8 @@ describe('검수 API', () => {
   it('같은 version을 읽은 동시 수정은 하나만 저장되고 나머지는 VERSION_CONFLICT', async () => {
     db.holdReads(2);
     const results = await Promise.all([
-      change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 111 }] }),
-      change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 222 }] }, REVIEWER2),
+      change('corrections', { version: 0, corrections: [{ field: 'claimAmount', value: 111 }] }),
+      change('corrections', { version: 0, corrections: [{ field: 'claimAmount', value: 222 }] }, REVIEWER2),
     ]);
     expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
     expect(results.find((result) => result.status === 409)?.body.code).toBe('VERSION_CONFLICT');
@@ -251,7 +252,7 @@ describe('검수 API', () => {
   });
 
   it('다른 검수자가 수정한 뒤 이전 version으로 승인하면 409', async () => {
-    await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 111 }] }, REVIEWER2);
+    await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', value: 111 }] }, REVIEWER2);
     expect(await change('approve', { version: 0 })).toMatchObject({ status: 409, body: { code: 'VERSION_CONFLICT' } });
     expect(db.doc.status).toBe('NEEDS_REVIEW');
     expect((await change('approve', { version: 1 })).status).toBe(200);
@@ -259,7 +260,7 @@ describe('검수 API', () => {
 
   it('모든 행위를 사용자 주체로 남기고 필드 값, 금액, 메모는 넣지 않는다', async () => {
     await call(REVIEWER, 'GET', `/${TASK}`);
-    await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', amount: 50_321 }] });
+    await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', value: 50_321 }] });
     await change('approve', { version: 1, note: '홍길순 본인 확인' });
 
     expect(db.audits.map((log) => log.action)).toEqual(['REVIEW_VIEWED', 'REVIEW_CORRECTED', 'REVIEW_APPROVED']);

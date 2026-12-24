@@ -11,7 +11,7 @@
 | F-03 | 시스템 | 구조화 추출과 필드별 신뢰도 산출 |
 | F-04 | 시스템 | 규칙 검증과 사유 코드 부여 |
 | F-05 | 시스템 | 신뢰도와 한도 기준 자동 승인 또는 검수 큐 분기 |
-| F-06 | 검수자 | 원본과 추출값 비교, 금액 수정, 중복 확인, 보완 요청, 승인, 반려 |
+| F-06 | 검수자 | 원본과 추출값 비교, 금액과 이름과 날짜 수정, 중복 확인, 보완 요청, 승인, 반려 |
 | F-07 | 시스템 | 승인 건 모의 ERP 반영(MCP 도구 호출) |
 | F-08 | 관리자 | 임계값, 자동 승인 한도, 권한 관리 |
 | F-09 | 관리자 | 대시보드(처리율, 검수 대기, 비용, 처리 시간) |
@@ -178,7 +178,7 @@ claim 단위로 여러 문서를 묶는 claims 테이블을 두고 documents.cla
 | PipelineStepName | MASK, CLASSIFY, EXTRACT, JUDGE, VALIDATE, ROUTE, POST |
 | StepStatus | RUNNING, SUCCEEDED, FAILED |
 | ReviewStatus | OPEN, IN_PROGRESS, DONE |
-| DecisionAction | APPROVE, REJECT, REQUEST_INFO, CORRECT_AMOUNT |
+| DecisionAction | APPROVE, REJECT, REQUEST_INFO, CORRECT_FIELD |
 
 시스템은 사용자 역할이 아니며 감사 로그 actor에 `system`으로 기록합니다. documents.type은 분류 전에는 비어 있습니다.
 
@@ -1159,13 +1159,24 @@ seed 42, L2 PNG, 시나리오별 2세트(16세트, 문서 62건)와 R-03 원 세
 | --- | --- | --- |
 | GET /review/tasks | limit(1~100, 기본 50), offset | 미결 검수 작업 목록, priority 내림차순 다음 오래된 순서 |
 | GET /review/tasks/:id | | 필드 값과 신뢰도, 검수 사유, 규칙 결과, 수정 내역, version |
-| POST /review/tasks/:id/corrections | version, corrections[{ field, itemIndex, amount }] | 금액 수정, 작업은 IN_PROGRESS |
+| POST /review/tasks/:id/corrections | version, corrections[{ field, value }] | 필드 수정, 작업은 IN_PROGRESS |
 | POST /review/tasks/:id/approve | version, note(선택) | 문서 APPROVED, 작업 DONE |
 | POST /review/tasks/:id/reject | version, note(필수) | 문서 REJECTED, 작업 DONE |
 
 - 필드 신뢰도: ROUTE가 검수 작업을 만들 때 분기에 쓴 값, 필드별 신뢰도와 근거, 문서 신뢰도, 임계값을 review_tasks.snapshot에 남기고 상세 API는 이 값을 보여 줍니다. 모델이나 설정이 나중에 바뀌어도 검수자는 분기 당시의 근거를 봅니다. 분류 실패 문서는 추출값이 없어 snapshot이 비어 있습니다.
 - 규칙 결과: passed와 detail.applicable을 함께 읽어 outcome을 PASSED, VIOLATED, NOT_APPLICABLE로 돌려줍니다. applicable이 true로 확인되지 않은 passed=true는 통과로 보지 않습니다.
-- 수정 대상은 금액입니다(F-06, CORRECT_AMOUNT). 청구서 claimAmount, 세부내역서 total과 items의 항목 금액(itemIndex로 지정), 영수증 paidAmount만 받습니다. 추출 원본은 바꾸지 않고 수정값을 review_tasks.corrections에 따로 두며, 같은 필드를 다시 고치면 마지막 값이 남습니다.
+- 수정 대상은 금액, 이름, 날짜입니다(F-06, CORRECT_FIELD). 값은 문서 유형별 Zod 형식으로 검증하고 null로는 고칠 수 없습니다. 형식이 틀리면 400이며 오류 메시지에 입력 값을 넣지 않습니다.
+
+| 문서 유형 | 이름 | 날짜 | 금액 |
+| --- | --- | --- | --- |
+| CLAIM_FORM | claimant, accountHolder | claimDate | claimAmount |
+| ITEMIZED_BILL | hospital, items의 name | treatmentDate | total, items의 amount |
+| RECEIPT | hospital, patientName | treatmentDate | paidAmount |
+| BANK_COPY | accountHolder | | |
+
+- items는 배열 전체를 보냅니다. 빠지거나 밀린 행을 고치려면 행을 더하거나 뺄 수 있어야 하기 때문입니다. 1~100행이고 모든 행에 이름과 금액이 있어야 합니다.
+- 마스킹 계좌번호는 수정 대상이 아닙니다. 검수자가 마스킹되지 않은 번호를 입력하는 경로를 만들지 않습니다. 문서 유형도 수정할 수 없습니다.
+- 추출 원본은 바꾸지 않고 수정값을 review_tasks.corrections에 따로 두며, 같은 필드를 다시 고치면 마지막 값이 남습니다. 두 회차 모두 스키마 위반이라 값이 없는 문서도 유형이 정해졌으면 수정할 수 있고, 분류 실패 문서는 수정할 수 없습니다.
 - 수정해도 규칙을 다시 판정하지 않습니다. 상세 응답의 rulesOutdated가 true면 규칙 결과가 수정 전 값 기준이라는 뜻입니다. 수정값 재판정과 R-03 키 반영은 다음 단계에서 다룹니다.
 - 상태는 앞으로만 이동합니다. 문서는 NEEDS_REVIEW에서만 APPROVED나 REJECTED가 되고, 작업은 OPEN, IN_PROGRESS, DONE 순서로만 바뀝니다.
 - 낙관적 잠금: 변경 요청은 상세에서 읽은 version을 함께 보냅니다. `(id, version, status != DONE)` 조건으로 갱신하면서 version을 1 올리고, 갱신된 행이 없으면 409입니다. 이미 끝난 작업은 ALREADY_DECIDED, 그 밖의 버전 차이는 VERSION_CONFLICT입니다. 작업, 문서, decisions, 감사 로그는 한 트랜잭션으로 묶어 하나라도 실패하면 모두 되돌립니다.

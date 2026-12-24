@@ -71,7 +71,7 @@ enum DecisionAction {
   APPROVE
   REJECT
   REQUEST_INFO
-  CORRECT_AMOUNT
+  CORRECT_FIELD
 }
 
 // ── 사용자와 청구 ───────────────────────────────────────
@@ -201,7 +201,7 @@ model ReviewTask {
   reasons     Json
   // 분기 당시 값, 필드 신뢰도, 임계값, 분류 실패 문서는 null
   snapshot    Json?
-  // 검수자 금액 수정값 배열, 추출 원본은 바꾸지 않음
+  // 검수자 필드 수정값 배열, 추출 원본은 바꾸지 않음
   corrections Json         @default("[]")
   status      ReviewStatus @default(OPEN)
   // 낙관적 잠금, 변경마다 1 증가

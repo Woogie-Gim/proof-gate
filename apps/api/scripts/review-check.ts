@@ -130,7 +130,7 @@ async function run(): Promise<void> {
   check(statuses.map((doc) => doc.status).join() === 'APPROVED,REJECTED', '문서 상태 APPROVED, REJECTED');
 
   await checkParallel(reviewer, '승인', 'approve', () => ({ version: 0 }), 'ALREADY_DECIDED');
-  await checkParallel(reviewer, '수정', 'corrections', (index) => ({ version: 0, corrections: [{ field: 'claimAmount', amount: 1000 + index }] }), 'VERSION_CONFLICT');
+  await checkParallel(reviewer, '수정', 'corrections', (index) => ({ version: 0, corrections: [{ field: 'claimAmount', value: 1000 + index }] }), 'VERSION_CONFLICT');
 }
 
 // 같은 version으로 동시에 보낸 요청 중 하나만 성공하고 기록도 1건씩만 남는지 확인

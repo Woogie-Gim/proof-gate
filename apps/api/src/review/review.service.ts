@@ -5,7 +5,7 @@ import type { AuthUser } from '../auth/access';
 import type { Prisma } from '../generated/prisma/client';
 import type { DecisionAction, DocumentStatus, DocumentType, ReviewStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
-import { type Correction, correctionPath, correctionSchema, isCorrectable, mergeCorrections } from './corrections';
+import { type Correction, correctionInputSchema, correctionsSchema, mergeCorrections, parseCorrections } from './corrections';
 import { type ReviewSnapshot, reviewSnapshotSchema } from './review-snapshot';
 import { type RuleResultView, toRuleResult } from './rule-outcome';
 
@@ -16,7 +16,7 @@ export const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().nonnegative().default(0),
 });
-export const correctInputSchema = z.strictObject({ version: versionSchema, corrections: z.array(correctionSchema).min(1).max(100) });
+export const correctInputSchema = z.strictObject({ version: versionSchema, corrections: z.array(correctionInputSchema).min(1).max(20) });
 export const approveInputSchema = z.strictObject({ version: versionSchema, note: noteSchema.optional() });
 export const rejectInputSchema = z.strictObject({ version: versionSchema, note: noteSchema });
 
@@ -36,7 +36,10 @@ export interface ReviewTaskSummary {
 
 export interface ReviewFieldView {
   field: string;
+  // 추출값, 수정해도 바뀌지 않음
   value: unknown;
+  // 검수자 수정값, 수정하지 않은 필드는 null
+  correctedValue: Correction['value'] | null;
   confidence: number;
   source: string;
   belowThreshold: boolean;
@@ -66,7 +69,6 @@ type TaskWithRules = Prisma.ReviewTaskGetPayload<{ include: typeof taskInclude }
 type Tx = Prisma.TransactionClient;
 
 const reasonsSchema = z.array(z.string());
-const correctionsSchema = z.array(correctionSchema);
 
 function snapshotOf(task: { snapshot: unknown }): ReviewSnapshot | null {
   return task.snapshot === null ? null : reviewSnapshotSchema.parse(task.snapshot);
@@ -88,12 +90,13 @@ function toSummary(task: TaskRow, snapshot: ReviewSnapshot | null): ReviewTaskSu
   };
 }
 
-function toFields(snapshot: ReviewSnapshot | null): ReviewFieldView[] {
+function toFields(snapshot: ReviewSnapshot | null, corrections: readonly Correction[]): ReviewFieldView[] {
   if (snapshot === null) return [];
   const values = new Map<string, unknown>(Object.entries(snapshot.fields ?? {}));
   return Object.entries(snapshot.fieldDetails).map(([field, { source, confidence }]) => ({
     field,
     value: values.get(field) ?? null,
+    correctedValue: corrections.find((correction) => correction.field === field)?.value ?? null,
     confidence,
     source,
     belowThreshold: confidence < snapshot.threshold,
@@ -101,7 +104,7 @@ function toFields(snapshot: ReviewSnapshot | null): ReviewFieldView[] {
   }));
 }
 
-// 검수 목록, 상세, 금액 수정, 승인, 반려 (SPEC 7.11)
+// 검수 목록, 상세, 필드 수정, 승인, 반려 (SPEC 7.11)
 @Injectable()
 export class ReviewService {
   constructor(
@@ -134,7 +137,7 @@ export class ReviewService {
       ...toSummary(task, snapshot),
       documentStatus: task.document.status,
       threshold: snapshot?.threshold ?? null,
-      fields: toFields(snapshot),
+      fields: toFields(snapshot, corrections),
       corrections,
       rules: task.document.validations.map(toRuleResult),
       rulesOutdated: corrections.length > 0,
@@ -145,18 +148,17 @@ export class ReviewService {
   async correct(id: string, input: z.infer<typeof correctInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
     return this.prisma.$transaction(async (tx) => {
       const task = await this.loadOpen(tx, id, input.version);
-      const fields = snapshotOf(task)?.fields ?? null;
-      const invalid = input.corrections.filter((correction) => fields === null || !isCorrectable(fields, correction));
-      if (invalid.length > 0) {
-        throw new BadRequestException(`이 문서에서 수정할 수 없는 필드: ${invalid.map(correctionPath).join(', ')}`);
+      if (task.document.type === null) {
+        throw new BadRequestException('유형을 분류하지 못한 문서는 수정할 수 없음');
       }
-      const corrections = mergeCorrections(correctionsSchema.parse(task.corrections), input.corrections);
+      const incoming = parseCorrections(task.document.type, input.corrections);
+      const corrections = mergeCorrections(correctionsSchema.parse(task.corrections), incoming);
       const version = await this.lock(tx, task, { status: 'IN_PROGRESS', corrections, assignedTo: user.id });
-      await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: 'CORRECT_AMOUNT' } });
+      await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: 'CORRECT_FIELD' } });
       await this.record(tx, 'REVIEW_CORRECTED', task, user, {
         fromVersion: task.version,
         version,
-        fields: [...new Set(input.corrections.map(correctionPath))],
+        fields: [...new Set(incoming.map((correction) => correction.field))],
       });
       return { id, status: 'IN_PROGRESS', documentStatus: task.document.status, version };
     });
@@ -191,7 +193,7 @@ export class ReviewService {
         version,
         from: 'NEEDS_REVIEW',
         to: decision.to,
-        corrected: correctionsSchema.parse(task.corrections).map(correctionPath),
+        corrected: correctionsSchema.parse(task.corrections).map((correction) => correction.field),
         violatedRules: task.document.validations.map(toRuleResult).filter((rule) => rule.outcome === 'VIOLATED').map((rule) => rule.ruleId),
         hasNote: input.note !== undefined,
       });

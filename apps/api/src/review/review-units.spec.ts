@@ -1,11 +1,12 @@
-import type { ItemizedBill } from '@proofgate/schema';
+import { BadRequestException } from '@nestjs/common';
+import type { DocumentType, ItemizedBill } from '@proofgate/schema';
 import { describe, expect, it } from 'vitest';
 import { ACCESS_RULE } from '../auth/access';
 import { AuthController } from '../auth/auth.controller';
 import type { ResolvedContinuous } from '../confidence/continuous-confidence';
 import { DocumentsController } from '../documents/documents.controller';
 import { HealthController } from '../health/health.controller';
-import { correctionSchema, isCorrectable, mergeCorrections } from './corrections';
+import { applyCorrections, mergeCorrections, parseCorrections } from './corrections';
 import { buildReviewSnapshot, reviewSnapshotSchema } from './review-snapshot';
 import { ReviewController } from './review.controller';
 import { ruleOutcomeOf, toRuleResult } from './rule-outcome';
@@ -23,20 +24,40 @@ describe('ruleOutcomeOf', () => {
   });
 });
 
-describe('금액 수정', () => {
-  it('항목은 추출된 행만 고칠 수 있다', () => {
-    expect(isCorrectable(BILL, { field: 'items', itemIndex: 0, amount: 1 })).toBe(true);
-    expect(isCorrectable(BILL, { field: 'items', itemIndex: 1, amount: 1 })).toBe(false);
-    expect(isCorrectable({ ...BILL, items: null }, { field: 'items', itemIndex: 0, amount: 1 })).toBe(false);
-    expect(isCorrectable(BILL, { field: 'claimAmount', amount: 1 })).toBe(false);
-    expect(correctionSchema.safeParse({ field: 'items', amount: 1 }).success).toBe(false);
+describe('필드 수정', () => {
+  const parse = (type: DocumentType, field: string, value: unknown) => parseCorrections(type, [{ field, value }]);
+
+  it('유형별 금액, 이름, 날짜를 형식에 맞으면 받고 이름은 앞뒤 공백을 지운다', () => {
+    expect(parse('CLAIM_FORM', 'claimant', ' 홍길순 ')).toEqual([{ field: 'claimant', value: '홍길순' }]);
+    expect(parse('RECEIPT', 'treatmentDate', '2026-10-07')).toEqual([{ field: 'treatmentDate', value: '2026-10-07' }]);
+    expect(parse('BANK_COPY', 'accountHolder', '홍길순')).toHaveLength(1);
+    expect(parse('ITEMIZED_BILL', 'items', [{ name: '진찰료', amount: 100 }, { name: '검사료', amount: 0 }])).toHaveLength(1);
   });
 
-  it('같은 필드는 마지막 값만 남고 다른 항목은 유지한다', () => {
-    expect(mergeCorrections([{ field: 'items', itemIndex: 0, amount: 1 }, { field: 'total', amount: 2 }], [{ field: 'items', itemIndex: 0, amount: 3 }])).toEqual([
-      { field: 'items', itemIndex: 0, amount: 3 },
-      { field: 'total', amount: 2 },
-    ]);
+  it.each<[DocumentType, string, unknown]>([
+    ['CLAIM_FORM', 'claimant', ''], ['CLAIM_FORM', 'claimant', null], ['CLAIM_FORM', 'claimant', 'ㄱ'.repeat(101)],
+    ['CLAIM_FORM', 'claimDate', '2026-02-30'], ['CLAIM_FORM', 'claimDate', '2026/10/07'],
+    ['CLAIM_FORM', 'claimAmount', 1.5], ['CLAIM_FORM', 'claimAmount', '100'], ['CLAIM_FORM', 'claimAmount', -1],
+    ['ITEMIZED_BILL', 'items', []], ['ITEMIZED_BILL', 'items', [{ name: '진찰료', amount: null }]], ['ITEMIZED_BILL', 'items', [{ name: '진찰료', amount: 1, memo: 'x' }]],
+    ['CLAIM_FORM', 'hospital', '온울내과의원'], ['CLAIM_FORM', 'type', 'RECEIPT'], ['CLAIM_FORM', 'constructor', 'x'],
+    ['BANK_COPY', 'maskedAccountNumber', '302-****-***418'],
+  ])('%s %s %j는 거부한다', (type, field, value) => {
+    expect(() => parse(type, field, value)).toThrow(BadRequestException);
+  });
+
+  it('형식 오류 메시지에 입력 값을 넣지 않는다', () => {
+    expect(() => parse('CLAIM_FORM', 'claimDate', '홍길순')).toThrow(expect.not.objectContaining({ message: expect.stringContaining('홍길순') as string }) as Error);
+  });
+
+  it('같은 필드는 마지막 값만 남고 추출값에 덮어쓴다', () => {
+    const merged = mergeCorrections([{ field: 'total', value: 1 }, { field: 'hospital', value: '가' }], [{ field: 'total', value: 2 }]);
+    expect(merged).toEqual([{ field: 'total', value: 2 }, { field: 'hospital', value: '가' }]);
+    expect(applyCorrections('ITEMIZED_BILL', BILL, merged)).toEqual({ ...BILL, total: 2, hospital: '가' });
+    expect(applyCorrections('ITEMIZED_BILL', BILL, [])).toBe(BILL);
+  });
+
+  it('추출값이 없는 문서는 수정한 필드만 채우고 나머지는 null', () => {
+    expect(applyCorrections('BANK_COPY', null, [{ field: 'accountHolder', value: '홍길순' }])).toEqual({ type: 'BANK_COPY', accountHolder: '홍길순', maskedAccountNumber: null });
   });
 });
 
