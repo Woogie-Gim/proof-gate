@@ -70,6 +70,7 @@ class MemoryDb {
   };
   readonly bill = other(201, CLAIM, billOf(48_123));
   readonly receipt = other(202, CLAIM, RECEIPT);
+  extra: OtherDoc | null = null;
   priors: OtherDoc[] = [];
   // 청구서 VALIDATE 결과의 값
   values: ExtractedDocument | null | undefined = SNAPSHOT.fields;
@@ -140,7 +141,7 @@ class MemoryDb {
       document: {
         findMany: ({ where }: { where: { claimId?: string } }) => {
           const own = { ...(this.doc as unknown as OtherDoc), fields: this.values, corrections: this.task.corrections as unknown[] };
-          return Promise.resolve((where.claimId === undefined ? this.priors : [own, this.bill, this.receipt]).map(include));
+          return Promise.resolve((where.claimId === undefined ? this.priors : [own, this.bill, this.receipt, ...(this.extra === null ? [] : [this.extra])]).map(include));
         },
         updateMany: ({ where, data }: { where: { status: string }; data: Row }) => Promise.resolve(this.doc.status === where.status ? update(this.doc, data) : { count: 0 }),
       },
@@ -223,11 +224,13 @@ describe('검수 API', () => {
   });
 
   it('상세는 필드별 신뢰도와 규칙의 통과, 위반, 판정 불가를 구분한다', async () => {
+    db.bill.fields = billOf(50_321);
     const { status, body } = await call(REVIEWER, 'GET', `/${TASK}`);
     expect(status).toBe(200);
     expect(body).toMatchObject({ threshold: 0.8, reasons: ['R-01', 'LOW_CONFIDENCE'], blockingRules: ['R-01'] });
     expect(body.fields).toContainEqual({ field: 'claimant', value: '홍길순', correctedValue: null, confidence: 0.5, source: 'pending', belowThreshold: true, formatViolation: false });
-    expect((body.rules as Row[]).map((rule) => [rule.ruleId, rule.outcome, rule.code])).toEqual([
+    const rules = (body.rules as Row[]).filter((rule) => ['R-01', 'R-05', 'R-09'].includes(String(rule.ruleId)));
+    expect(rules.map((rule) => [rule.ruleId, rule.outcome, rule.code])).toEqual([
       ['R-01', 'VIOLATED', 'TOTAL_MISMATCH'],
       ['R-05', 'PASSED', null],
       ['R-09', 'NOT_APPLICABLE', null],
@@ -383,6 +386,44 @@ describe('검수 API', () => {
       db.doc.status = 'NEEDS_REVIEW';
       db.bill.duplicateOf = [PRIOR_CLAIM];
       expect(await change('approve', { version: 0 })).toMatchObject({ status: 409, body: { code: 'REVALIDATION_UNAVAILABLE' } });
+    });
+  });
+
+  describe('불완전한 서류가 있는 청구의 승인 차단', () => {
+    const expectBlocked = async (version: number, documents: unknown[]) => {
+      const before = { task: { ...db.task }, decisions: db.decisions.length };
+      expect(await change('approve', { version })).toMatchObject({ status: 409, body: { code: 'INCOMPLETE_DOCUMENTS', documents } });
+      expect(db.task).toEqual(before.task);
+      expect(db.doc.status).toBe('NEEDS_REVIEW');
+      expect(db.decisions).toHaveLength(before.decisions);
+    };
+
+    it('분류 실패 문서는 승인할 수 없다', async () => {
+      db.doc.type = null;
+      db.task.snapshot = null;
+      await expectBlocked(0, [{ documentId: DOC, reason: 'UNCLASSIFIED', fields: [] }]);
+      expect((await change('reject', { version: 0, note: '다시 제출 필요' })).status).toBe(200);
+    });
+
+    it('같은 청구에 분류 실패 문서가 있으면 다른 서류도 승인할 수 없다', async () => {
+      db.extra = { ...other(203, CLAIM, RECEIPT), type: null, status: 'NEEDS_REVIEW', fields: undefined };
+      await expectBlocked(0, [{ documentId: uuid(203), reason: 'UNCLASSIFIED', fields: [] }]);
+    });
+
+    it('빈 값이 있으면 막고, 검수자가 채우면 승인된다', async () => {
+      db.values = { ...SNAPSHOT.fields, claimAmount: null } as ExtractedDocument;
+      await expectBlocked(0, [{ documentId: DOC, reason: 'MISSING_FIELDS', fields: ['claimAmount'] }]);
+      expect((await change('corrections', { version: 0, corrections: [{ field: 'claimAmount', value: 48_123 }] })).status).toBe(200);
+      expect((await change('approve', { version: 1 })).status).toBe(200);
+    });
+
+    it('다른 서류의 항목 안 빈 금액과 값이 전혀 없는 서류도 막는다', async () => {
+      db.bill.fields = { type: 'ITEMIZED_BILL', hospital: '온울내과의원', treatmentDate: '2026-10-07', items: [{ name: '진찰료', amount: null }], total: 48_123 };
+      db.receipt.fields = null;
+      await expectBlocked(0, [
+        { documentId: db.bill.id, reason: 'MISSING_FIELDS', fields: ['items'] },
+        { documentId: db.receipt.id, reason: 'MISSING_FIELDS', fields: ['hospital', 'treatmentDate', 'patientName', 'paidAmount'] },
+      ]);
     });
   });
 

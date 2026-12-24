@@ -10,6 +10,7 @@ import { ruleConfigFrom, validationData } from '../rules/rule-config';
 import { checksForDocument, evaluateClaim } from '../rules/rule-engine';
 import type { RuleCheck, RuleDocument, RuleId } from '../rules/rule-types';
 import { applyCorrections, correctionsSchema } from './corrections';
+import { type IncompleteDocument, incompleteDocumentsOf } from './incomplete-documents';
 
 type Tx = Prisma.TransactionClient;
 
@@ -18,6 +19,13 @@ const ACCEPTABLE_RULES: readonly string[] = ['R-05' satisfies RuleId];
 
 export function blockingRulesOf(violatedRules: readonly string[]): string[] {
   return violatedRules.filter((ruleId) => !ACCEPTABLE_RULES.includes(ruleId));
+}
+
+export interface ClaimEvaluation {
+  checks: RuleCheck[];
+  incompleteDocuments: IncompleteDocument[];
+  // validations를 갱신할 검수 대기 문서
+  reviewDocumentIds: string[];
 }
 
 const PROCESSING: readonly DocumentStatus[] = ['UPLOADED', 'MASKED', 'CLASSIFIED', 'EXTRACTED', 'VALIDATED'];
@@ -53,8 +61,24 @@ export class ClaimRevalidationService {
     await tx.$queryRaw`SELECT 1 FROM claims WHERE id = ${claimId}::uuid FOR UPDATE`;
   }
 
-  // 전 문서의 규칙을 다시 판정하고 검수 대기 문서의 validations를 갱신, 이미 결정된 문서의 기록은 그대로 둠
-  async revalidate(tx: Tx, claimId: string): Promise<RuleCheck[]> {
+  // 다시 판정하고 검수 대기 문서의 validations를 갱신, 이미 결정된 문서의 기록은 그대로 둠
+  async revalidate(tx: Tx, claimId: string): Promise<ClaimEvaluation> {
+    const evaluation = await this.evaluate(tx, claimId);
+    for (const documentId of evaluation.reviewDocumentIds) {
+      for (const check of checksForDocument(evaluation.checks, documentId)) {
+        const data = validationData(check);
+        await tx.validation.upsert({
+          where: { documentId_ruleId: { documentId, ruleId: check.ruleId } },
+          create: { documentId, ruleId: check.ruleId, ...data },
+          update: data,
+        });
+      }
+    }
+    return evaluation;
+  }
+
+  // 수정값을 반영해 claim 전 문서를 판정, 저장하지 않음
+  async evaluate(tx: Pick<Tx, 'claim' | 'document'>, claimId: string): Promise<ClaimEvaluation> {
     const claim = await tx.claim.findUniqueOrThrow({ where: { id: claimId } });
     const rows = await tx.document.findMany({ where: { claimId }, include: documentInclude, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
     if (rows.some((row) => PROCESSING.includes(row.status))) {
@@ -83,17 +107,11 @@ export class ClaimRevalidationService {
 
     const checks = evaluateClaim({ documents, priorDocuments }, ruleConfigFrom(this.config));
     this.assertDuplicateComparable(rows, checks, unreadable);
-    for (const row of rows.filter((item) => item.status === 'NEEDS_REVIEW')) {
-      for (const check of checksForDocument(checks, row.id)) {
-        const data = validationData(check);
-        await tx.validation.upsert({
-          where: { documentId_ruleId: { documentId: row.id, ruleId: check.ruleId } },
-          create: { documentId: row.id, ruleId: check.ruleId, ...data },
-          update: data,
-        });
-      }
-    }
-    return checks;
+    return {
+      checks,
+      incompleteDocuments: incompleteDocumentsOf(documents),
+      reviewDocumentIds: rows.filter((row) => row.status === 'NEEDS_REVIEW').map((row) => row.id),
+    };
   }
 
   // 앞선 claim 값을 읽지 못해 기존 R-03 위반이 사라져 보이면 통과로 바꾸지 않음

@@ -5,9 +5,11 @@ import type { AuthUser } from '../auth/access';
 import type { Prisma } from '../generated/prisma/client';
 import type { DecisionAction, DocumentStatus, DocumentType, ReviewStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
+import { validationData } from '../rules/rule-config';
 import { checksForDocument, violationsOf } from '../rules/rule-engine';
-import { blockingRulesOf, ClaimRevalidationService } from './claim-revalidation';
+import { blockingRulesOf, type ClaimEvaluation, ClaimRevalidationService } from './claim-revalidation';
 import { type Correction, correctionInputSchema, correctionsSchema, mergeCorrections, parseCorrections } from './corrections';
+import type { IncompleteDocument } from './incomplete-documents';
 import { type ReviewSnapshot, reviewSnapshotSchema } from './review-snapshot';
 import { type RuleResultView, toRuleResult } from './rule-outcome';
 
@@ -56,6 +58,8 @@ export interface ReviewTaskDetail extends ReviewTaskSummary {
   rules: RuleResultView[];
   // 남아 있으면 승인할 수 없는 위반 규칙
   blockingRules: string[];
+  // 같은 청구에서 분류하지 못했거나 값이 빈 문서, 남아 있으면 승인할 수 없음
+  incompleteDocuments: IncompleteDocument[];
 }
 
 export interface ReviewChangeResult {
@@ -76,9 +80,8 @@ const reasonsSchema = z.array(z.string());
 // 같은 claim 요청이 잠금을 기다릴 시간과 재판정 시간
 const TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 15_000 };
 
-// 저장된 규칙 결과의 위반 규칙 ID
-function violatedRulesOf(task: TaskWithRules): string[] {
-  return task.document.validations.map(toRuleResult).filter((rule) => rule.outcome === 'VIOLATED').map((rule) => rule.ruleId);
+function violatedIds(rules: readonly RuleResultView[]): string[] {
+  return rules.filter((rule) => rule.outcome === 'VIOLATED').map((rule) => rule.ruleId);
 }
 
 function snapshotOf(task: { snapshot: unknown }): ReviewSnapshot | null {
@@ -144,6 +147,10 @@ export class ReviewService {
     const task = await this.load(this.prisma, id);
     const snapshot = snapshotOf(task);
     const corrections = correctionsSchema.parse(task.corrections);
+    const evaluation = await this.currentEvaluation(task);
+    const rules = evaluation === null
+      ? task.document.validations.map(toRuleResult)
+      : checksForDocument(evaluation.checks, task.documentId).map((check) => toRuleResult({ ruleId: check.ruleId, ...validationData(check) }));
     await this.record(this.prisma, 'REVIEW_VIEWED', task, user, { version: task.version });
     return {
       ...toSummary(task, snapshot),
@@ -151,9 +158,21 @@ export class ReviewService {
       threshold: snapshot?.threshold ?? null,
       fields: toFields(snapshot, corrections),
       corrections,
-      rules: task.document.validations.map(toRuleResult),
-      blockingRules: blockingRulesOf(violatedRulesOf(task)),
+      rules,
+      blockingRules: blockingRulesOf(violatedIds(rules)),
+      incompleteDocuments: evaluation?.incompleteDocuments ?? [],
     };
+  }
+
+  // 검수 대기 문서는 지금 기준으로 판정, 끝난 문서와 판정할 수 없는 청구는 null로 저장된 결과를 쓰게 함
+  private async currentEvaluation(task: TaskWithRules): Promise<ClaimEvaluation | null> {
+    if (task.document.status !== 'NEEDS_REVIEW') return null;
+    try {
+      return await this.revalidation.evaluate(this.prisma, task.document.claimId);
+    } catch (error) {
+      if (error instanceof ConflictException) return null;
+      throw error;
+    }
   }
 
   // 추출 원본은 그대로 두고 수정값만 저장한 뒤 claim 규칙을 다시 판정
@@ -166,7 +185,7 @@ export class ReviewService {
       const incoming = parseCorrections(task.document.type, input.corrections);
       const corrections = mergeCorrections(correctionsSchema.parse(task.corrections), incoming);
       const version = await this.lock(tx, task, { status: 'IN_PROGRESS', corrections, assignedTo: user.id });
-      const violatedRules = violationsOf(checksForDocument(await this.revalidation.revalidate(tx, task.document.claimId), task.documentId));
+      const violatedRules = violationsOf(checksForDocument((await this.revalidation.revalidate(tx, task.document.claimId)).checks, task.documentId));
       await tx.decision.create({ data: { documentId: task.documentId, decidedBy: user.id, action: 'CORRECT_FIELD' } });
       await this.record(tx, 'REVIEW_CORRECTED', task, user, {
         fromVersion: task.version,
@@ -197,13 +216,7 @@ export class ReviewService {
       const task = await this.loadOpen(tx, id, input.version);
       const version = await this.lock(tx, task, { status: 'DONE', assignedTo: user.id });
       // 다른 서류의 수정이 반영되도록 승인 시점에 다시 판정, 반려는 규칙과 무관
-      const violatedRules = decision.action === 'APPROVE'
-        ? violationsOf(checksForDocument(await this.revalidation.revalidate(tx, task.document.claimId), task.documentId))
-        : violatedRulesOf(task);
-      const blockingRules = blockingRulesOf(violatedRules);
-      if (decision.action === 'APPROVE' && blockingRules.length > 0) {
-        throw new ConflictException({ code: 'RULE_VIOLATION', message: `규칙 위반이 남아 승인할 수 없음: ${blockingRules.join(', ')}`, rules: blockingRules });
-      }
+      const violatedRules = decision.action === 'APPROVE' ? await this.assertApprovable(tx, task) : violatedIds(task.document.validations.map(toRuleResult));
       // 검수 대기 문서만 전진, 다른 경로로 상태가 바뀌었으면 전체 롤백
       const { count } = await tx.document.updateMany({ where: { id: task.documentId, status: 'NEEDS_REVIEW' }, data: { status: decision.to } });
       if (count !== 1) {
@@ -219,8 +232,22 @@ export class ReviewService {
         violatedRules,
         hasNote: input.note !== undefined,
       });
-      return { id, status: 'DONE', documentStatus: decision.to, version, violatedRules, blockingRules };
+      return { id, status: 'DONE', documentStatus: decision.to, version, violatedRules, blockingRules: blockingRulesOf(violatedRules) };
     }, TRANSACTION_OPTIONS);
+  }
+
+  // 불완전한 문서나 막는 위반이 있으면 409, 통과하면 승인을 막지 않는 위반 규칙 ID
+  private async assertApprovable(tx: Tx, task: TaskWithRules): Promise<string[]> {
+    const { checks, incompleteDocuments } = await this.revalidation.revalidate(tx, task.document.claimId);
+    if (incompleteDocuments.length > 0) {
+      throw new ConflictException({ code: 'INCOMPLETE_DOCUMENTS', message: '분류하지 못했거나 값이 빈 서류가 있어 승인할 수 없음', documents: incompleteDocuments });
+    }
+    const violatedRules = violationsOf(checksForDocument(checks, task.documentId));
+    const blockingRules = blockingRulesOf(violatedRules);
+    if (blockingRules.length > 0) {
+      throw new ConflictException({ code: 'RULE_VIOLATION', message: `규칙 위반이 남아 승인할 수 없음: ${blockingRules.join(', ')}`, rules: blockingRules });
+    }
+    return violatedRules;
   }
 
   private async load(client: Pick<Tx, 'reviewTask'>, id: string): Promise<TaskWithRules> {
