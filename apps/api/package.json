@@ -23,6 +23,7 @@
     "quality:measure": "tsx scripts/quality-measure.ts",
     "curve": "tsx scripts/confidence-curve.ts",
     "report:replay": "tsx scripts/report-replay.ts",
+    "review:check": "nest build && tsx scripts/review-check.ts",
     "flow:real": "nest build && tsx scripts/flow-real.ts",
     "eval:run": "nest build && tsx scripts/eval-run.ts"
   },
