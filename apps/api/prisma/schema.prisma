@@ -77,10 +77,13 @@ enum DecisionAction {
 // ── 사용자와 청구 ───────────────────────────────────────
 
 model User {
-  id        String   @id @default(uuid(7)) @db.Uuid
-  name      String
-  role      UserRole
-  createdAt DateTime @default(now()) @map("created_at")
+  id           String   @id @default(uuid(7)) @db.Uuid
+  loginId      String   @unique @map("login_id")
+  // scrypt 해시, 원문은 저장하지 않음
+  passwordHash String   @map("password_hash")
+  name         String
+  role         UserRole
+  createdAt    DateTime @default(now()) @map("created_at")
 
   assignedTasks ReviewTask[]
   decisions     Decision[]
@@ -190,16 +193,22 @@ model Validation {
 // ── 검수와 결정 ─────────────────────────────────────────
 
 model ReviewTask {
-  id         String       @id @default(uuid(7)) @db.Uuid
-  documentId String       @map("document_id") @db.Uuid
+  id          String       @id @default(uuid(7)) @db.Uuid
+  documentId  String       @map("document_id") @db.Uuid
   // 위반 심각도, 금액, 대기 시간 가중 합산값
-  priority   Float        @default(0)
+  priority    Float        @default(0)
   // 사유 코드 배열, 예: ["R-01", "LOW_CONFIDENCE"]
-  reasons    Json
-  status     ReviewStatus @default(OPEN)
-  assignedTo String?      @map("assigned_to") @db.Uuid
-  createdAt  DateTime     @default(now()) @map("created_at")
-  updatedAt  DateTime     @updatedAt @map("updated_at")
+  reasons     Json
+  // 분기 당시 값, 필드 신뢰도, 임계값, 분류 실패 문서는 null
+  snapshot    Json?
+  // 검수자 금액 수정값 배열, 추출 원본은 바꾸지 않음
+  corrections Json         @default("[]")
+  status      ReviewStatus @default(OPEN)
+  // 낙관적 잠금, 변경마다 1 증가
+  version     Int          @default(0)
+  assignedTo  String?      @map("assigned_to") @db.Uuid
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
 
   document Document @relation(fields: [documentId], references: [id])
   assignee User?    @relation(fields: [assignedTo], references: [id])
