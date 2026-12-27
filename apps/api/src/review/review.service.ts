@@ -1,9 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
 import { AuditService, type ReviewAuditAction } from '../audit/audit.service';
 import type { AuthUser } from '../auth/access';
 import type { Prisma } from '../generated/prisma/client';
 import type { DecisionAction, DocumentStatus, DocumentType, ReviewStatus } from '../generated/prisma/enums';
+import { PostingTriggerService } from '../posting/posting-trigger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { validationData } from '../rules/rule-config';
 import { checksForDocument, violationsOf } from '../rules/rule-engine';
@@ -140,10 +141,13 @@ function toFields(snapshot: ReviewSnapshot | null, corrections: readonly Correct
 // 검수 목록, 상세, 필드 수정, 승인, 반려 (SPEC 7.11)
 @Injectable()
 export class ReviewService {
+  private readonly logger = new Logger(ReviewService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly revalidation: ClaimRevalidationService,
+    private readonly posting: PostingTriggerService,
   ) {}
 
   // 미결 작업만, 우선순위가 같으면 오래된 순서
@@ -251,8 +255,19 @@ export class ReviewService {
     }, TRANSACTION_OPTIONS);
   }
 
-  approve(id: string, input: z.infer<typeof approveInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
-    return this.decide(id, input, user, { action: 'APPROVE', to: 'APPROVED', audit: 'REVIEW_APPROVED' });
+  async approve(id: string, input: z.infer<typeof approveInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {
+    const result = await this.decide(id, input, user, { action: 'APPROVE', to: 'APPROVED', audit: 'REVIEW_APPROVED' });
+    await this.requestPosting(id);
+    return result;
+  }
+
+  // 승인은 이미 커밋됨, 등록에 실패하면 워커가 주기적으로 찾아 다시 등록 (SPEC 7.12)
+  private async requestPosting(id: string): Promise<void> {
+    try {
+      await this.posting.enqueueIfReady((await this.load(this.prisma, id)).document.claimId);
+    } catch (error) {
+      this.logger.error(`ERP 전기 등록 실패 task=${id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   reject(id: string, input: z.infer<typeof rejectInputSchema>, user: AuthUser): Promise<ReviewChangeResult> {

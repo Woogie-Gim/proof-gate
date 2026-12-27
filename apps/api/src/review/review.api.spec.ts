@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../auth/access';
 import { AccessGuard } from '../auth/access.guard';
+import { PostingTriggerService } from '../posting/posting-trigger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ClaimRevalidationService } from './claim-revalidation';
 import type { ReviewSnapshot } from './review-snapshot';
@@ -171,14 +172,17 @@ describe('검수 API', () => {
   let app: INestApplication;
   let db: MemoryDb;
   let base: string;
+  let posting: (claimId: string) => Promise<void>;
 
   beforeEach(async () => {
     db = new MemoryDb();
+    posting = () => Promise.resolve();
     @Module({
       imports: [JwtModule.register({ secret: 's'.repeat(48), signOptions: { algorithm: 'HS256', expiresIn: 60 } })],
       controllers: [ReviewController],
       providers: [
         ReviewService, ClaimRevalidationService, AuditService,
+        { provide: PostingTriggerService, useValue: { enqueueIfReady: (claimId: string) => posting(claimId) } },
         { provide: ConfigService, useValue: { get: (key: string) => (key === 'RULE_CLAIM_DEADLINE_YEARS' ? 3 : 1_000_000) } },
         { provide: PrismaService, useValue: db.prisma() }, { provide: APP_GUARD, useClass: AccessGuard }],
     })
@@ -285,6 +289,24 @@ describe('검수 API', () => {
     expect(db.decisions).toHaveLength(1);
     expect(db.audits).toHaveLength(1);
     expect(db.task.version).toBe(1);
+  });
+
+  it('승인을 커밋한 뒤 전기 등록을 요청하고, 등록에 실패해도 승인은 유지한다', async () => {
+    const requested: string[] = [];
+    posting = (claimId) => {
+      requested.push(`${claimId}:${String(db.doc.status)}`);
+      return Promise.reject(new Error('Redis 연결 실패'));
+    };
+    expect((await change('approve', { version: 0 })).status).toBe(200);
+    expect(requested).toEqual([`${CLAIM}:APPROVED`]);
+    expect(db.doc.status).toBe('APPROVED');
+  });
+
+  it('반려는 전기 등록을 요청하지 않는다', async () => {
+    let requested = 0;
+    posting = () => Promise.resolve(void requested++);
+    expect((await change('reject', { version: 0, note: '사유' })).status).toBe(200);
+    expect(requested).toBe(0);
   });
 
   it('같은 version을 읽은 동시 수정은 하나만 저장되고 나머지는 VERSION_CONFLICT', async () => {

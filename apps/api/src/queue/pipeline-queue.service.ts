@@ -30,4 +30,11 @@ export class PipelineQueueService {
       removeOnFail: KEEP_FAILED_JOBS,
     });
   }
+
+  // 보관 중인 실패 잡이 같은 잡 ID 등록을 막지 않도록 지우고 등록
+  async requeue(documentId: string, step: PipelineStepName): Promise<void> {
+    const job = await this.queue.getJob(`${documentId}_${step}`);
+    if (job !== undefined && (await job.isFailed())) await job.remove();
+    await this.enqueue(documentId, step);
+  }
 }

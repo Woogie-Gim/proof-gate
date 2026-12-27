@@ -30,6 +30,7 @@ const SUMMARY_SCHEMAS: Partial<Record<PipelineStepName, z.ZodType<Prisma.InputJs
     formatViolations: z.array(z.string()).optional(),
     confidenceVersion: z.string().optional(),
   }),
+  POST: z.object({ claimId: z.string(), entryId: z.string(), duplicate: z.boolean() }),
 };
 
 // 허용 목록이 없는 단계나 형식이 다른 결과는 null

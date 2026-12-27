@@ -41,15 +41,20 @@ export function isRejectedClaim(statuses: readonly DocumentStatus[]): boolean {
 const validatedValuesSchema = z.object({ fields: extractedDocumentSchema.nullable().optional() });
 const duplicateDetailSchema = z.object({ duplicateOf: z.array(z.string()) });
 
-const documentInclude = {
+// 수정값을 반영한 문서 값에 필요한 관계, ERP 전기와 함께 사용
+export const ruleDocumentInclude = {
   pipelineSteps: { where: { step: 'VALIDATE', status: 'SUCCEEDED' }, select: { result: true } },
   reviewTasks: { orderBy: { createdAt: 'desc' }, take: 1, select: { corrections: true } },
+} as const satisfies Prisma.DocumentInclude;
+
+const documentInclude = {
+  ...ruleDocumentInclude,
   validations: { where: { ruleId: 'R-03', passed: false }, select: { detail: true } },
 } as const satisfies Prisma.DocumentInclude;
 type DocumentRow = Prisma.DocumentGetPayload<{ include: typeof documentInclude }>;
 
 // 수정값을 반영한 규칙 입력, 판정에 쓴 값이 저장되지 않은 문서는 null
-function toRuleDocument(doc: DocumentRow): RuleDocument | null {
+export function toRuleDocument(doc: Prisma.DocumentGetPayload<{ include: typeof ruleDocumentInclude }>): RuleDocument | null {
   const base = { documentId: doc.id, claimId: doc.claimId, fileHash: doc.fileHash, type: doc.type };
   if (doc.type === null) return { ...base, fields: null };
   const step = doc.pipelineSteps[0];

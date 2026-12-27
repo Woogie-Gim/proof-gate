@@ -25,6 +25,8 @@ import { UnsupportedInputError } from '../llm/image-input';
 import { callValidated } from '../llm/llm-call';
 import { LLM_PROVIDER, type LlmInput, type LlmProvider } from '../llm/llm.types';
 import { judgeOutputSchema } from '../llm/prompts/judge.v1';
+import { ClaimPostingService } from '../posting/claim-posting.service';
+import { PostingTriggerService } from '../posting/posting-trigger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { measureImageQuality, qualityResultSchema } from '../quality/measure-image';
 import { QUALITY_CONFIG } from '../quality/quality.module';
@@ -133,7 +135,7 @@ function unrecoverableIfBudget(error: unknown): unknown {
 const thresholdSettingSchema = z.number().min(0).max(1);
 export const CONFIDENCE_THRESHOLD_KEY = 'confidence_threshold';
 
-// 업로드부터 분기까지 단계 실행, SPEC 7.1
+// 업로드부터 분기와 전기까지 단계 실행, SPEC 7.1
 @Injectable()
 export class PipelineService {
   private readonly logger = new Logger(PipelineService.name);
@@ -149,6 +151,8 @@ export class PipelineService {
     @Inject(QUALITY_CONFIG) private readonly quality: QualityConfig,
     @Inject(CONFIDENCE_CONFIG) private readonly confidence: ConfidenceConfig,
     @Inject(CONFIDENCE_PRESET_JUDGE) private readonly presetJudge: boolean,
+    private readonly posting: ClaimPostingService,
+    private readonly postingTrigger: PostingTriggerService,
   ) {}
 
   async handle(step: PipelineStepName, documentId: string): Promise<void> {
@@ -167,7 +171,7 @@ export class PipelineService {
       case 'ROUTE':
         return this.route(doc);
       case 'POST':
-        throw new Error('POST 단계 미구현');
+        return this.posting.post(doc);
     }
   }
 
@@ -397,6 +401,7 @@ export class PipelineService {
       };
     });
     await this.advance(doc, result.route);
+    if (result.route === 'AUTO_APPROVED') await this.postingTrigger.enqueueIfReady(doc.claimId);
   }
 
   // 문서당 검수 작업 1건, 재실행해도 새로 만들지 않음

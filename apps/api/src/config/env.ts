@@ -61,6 +61,8 @@ export const envSchema = z.object({
   JUDGE_ADOPTED_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.9),
   // 모의 대형 모델 판정 오답 비율, 가정값 (SPEC 7.3)
   MOCK_JUDGE_ERROR_RATE: z.coerce.number().min(0).max(1).default(0.1),
+  // 모의 ERP MCP 서버 주소, 빈 문자열은 미설정이며 승인된 청구를 전기하지 않음 (SPEC 7.12)
+  ERP_MCP_URL: z.preprocess((value) => (value === '' ? undefined : value), z.url({ protocol: /^https?$/ }).optional()),
   // R-04 청구 기한(년)과 R-05 자동 승인 한도(원), SPEC 4.1 가안
   RULE_CLAIM_DEADLINE_YEARS: z.coerce.number().int().positive().default(3),
   RULE_AUTO_APPROVE_LIMIT_KRW: z.coerce.number().int().positive().default(1_000_000),
