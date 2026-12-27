@@ -5,9 +5,11 @@
   "scripts": {
     "dev": "nest start --watch",
     "dev:worker": "nest start --watch --entryFile worker",
+    "dev:erp": "nest start --watch --entryFile erp-mcp",
     "build": "nest build",
     "start": "node dist/main.js",
     "start:worker": "node dist/worker.js",
+    "start:erp": "node dist/erp-mcp.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.scripts.json",
     "test": "vitest run",
     "db:validate": "prisma validate",
@@ -30,6 +32,9 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
     "@aws-sdk/client-s3": "^3.1185.0",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/node": "^2.1.3",
+    "@modelcontextprotocol/server": "^2.6.0",
     "@nestjs/bullmq": "^12.0.2",
     "@nestjs/common": "^12.6.3",
     "@nestjs/config": "^12.1.1",

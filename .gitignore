@@ -12,3 +12,6 @@ packages/eval/out/
 
 # 로컬 DB 백업
 backups/
+
+# 모의 ERP 전기 내역
+apps/api/data/
