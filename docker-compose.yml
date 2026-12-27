@@ -61,6 +61,26 @@ services:
         fi
     restart: "no"
 
+  # 모의 ERP MCP 서버, 인증이 없으므로 호스트의 127.0.0.1에만 공개
+  erp-mcp:
+    build:
+      context: .
+      dockerfile: infra/erp-mcp.Dockerfile
+    environment:
+      ERP_MCP_HOST: 0.0.0.0
+      ERP_MCP_PORT: 3200
+      ERP_DB_PATH: /data/erp.db
+    ports:
+      - "127.0.0.1:${ERP_MCP_PORT:-3200}:3200"
+    volumes:
+      - erpdata:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3200/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
   pgdata:
   seaweeddata:
+  erpdata:

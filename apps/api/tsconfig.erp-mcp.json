@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "incremental": false
+  },
+  "include": ["src/erp-mcp.ts", "src/erp-mcp/**/*"],
+  "exclude": ["**/*.spec.ts"]
+}
