@@ -54,3 +54,19 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  # 모의 ERP 이미지가 빌드되고 상태 확인까지 통과하는지 확인
+  erp-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compose config
+        run: docker compose config --quiet
+
+      - name: Build and start mock ERP
+        run: docker compose up -d --build --wait erp-mcp
+
+      - name: Health
+        run: curl --fail --silent http://127.0.0.1:3200/health
