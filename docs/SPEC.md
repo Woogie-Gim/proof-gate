@@ -739,7 +739,7 @@ claim 지표 (핵심 필드 기준, 6.5)
 
 ## 7. 파이프라인 실행
 
-업로드부터 분기까지의 실행 규칙입니다. 7.6의 임시 구현은 표에 적은 주차에 교체하고, 교체한 항목은 완료로 표시합니다.
+업로드부터 분기와 전기까지의 실행 규칙입니다. 7.6의 임시 구현은 표에 적은 주차에 교체하고, 교체한 항목은 완료로 표시합니다.
 
 ### 7.1 흐름과 상태 전이
 
@@ -751,6 +751,7 @@ claim 지표 (핵심 필드 기준, 6.5)
 | 4 | EXTRACT | 분류된 유형의 스키마로 2회 추출, 회차별 extractions 기록, 필드 신뢰도 산출 | EXTRACTED |
 | 5 | VALIDATE | claim의 모든 문서가 EXTRACTED 이상이 된 뒤 문서별로 실행, 규칙 결과를 validations에 기록 | VALIDATED |
 | 6 | ROUTE | 위반과 신뢰도로 분기, NEEDS_REVIEW면 review_tasks 생성 | AUTO_APPROVED 또는 NEEDS_REVIEW |
+| 7 | POST | claim의 모든 문서가 승인되면 청구 단위로 한 번 모의 ERP에 전기(7.12) | POSTED (claim의 모든 문서) |
 
 - 한 번의 업로드 요청이 claim 하나이며 문서 세트는 업로드 시점에 고정됩니다. 보완 서류 추가(WAITING)는 W6에서 다룹니다.
 - 각 단계는 결과를 DB에 기록한 뒤 다음 단계 잡을 등록합니다. EXTRACT를 끝낸 문서와 분류 실패로 NEEDS_REVIEW가 된 문서는 상태를 커밋한 뒤 claim에 EXTRACTED 전 상태(UPLOADED, MASKED, CLASSIFIED) 문서가 남았는지 확인하고, 없으면 유형이 정해진 문서 전체의 VALIDATE 잡을 등록합니다. 커밋 후 확인하므로 마지막에 끝난 문서가 반드시 등록하며, 중복 등록은 잡 ID와 단계 행이 막습니다.
@@ -761,7 +762,7 @@ claim 지표 (핵심 필드 기준, 6.5)
 
 ### 7.2 단계 실행과 멱등성
 
-단계 행은 내용 단계(MASK, QUALITY, CLASSIFY, EXTRACT, JUDGE)는 `(content_hash, step)`으로, 문서 단계(VALIDATE, ROUTE)는 `(document_id, step)`으로 찾습니다. 재시도와 재처리는 새 행을 넣지 않고 같은 행을 갱신합니다.
+단계 행은 내용 단계(MASK, QUALITY, CLASSIFY, EXTRACT, JUDGE)는 `(content_hash, step)`으로, 문서 단계(VALIDATE, ROUTE, POST)는 `(document_id, step)`으로 찾습니다. 재시도와 재처리는 새 행을 넣지 않고 같은 행을 갱신합니다.
 
 | 단계 | content_hash |
 | --- | --- |
@@ -769,7 +770,7 @@ claim 지표 (핵심 필드 기준, 6.5)
 | QUALITY | sha256(`{file_hash}:quality:{품질 버전}`). 품질 버전은 `apps/api/config/quality.json`의 `version`(지표 계산이나 정규화, 등급 경계를 바꾸면 올림) |
 | CLASSIFY, EXTRACT | sha256(`{file_hash}:{model}:{prompt_version}`)의 16진 문자열. prompt_version은 단계별 프롬프트 버전(분류는 classify, 추출은 extract 버전) |
 | JUDGE | sha256(`{EXTRACT content_hash}:{대형 모델}:{judge 프롬프트 버전}`). 추출 결과가 같으면 같은 판정을 재사용하고, 추출 모델이나 프롬프트가 바뀌면 판정도 다시 함 |
-| VALIDATE, ROUTE | 비움 |
+| VALIDATE, ROUTE, POST | 비움. POST는 청구서 문서에만 행을 둠(7.12) |
 
 - 모델이나 프롬프트 버전이 바뀌면 키가 바뀌므로 이전 결과를 재사용하지 않고 다시 호출합니다. 모의 제공자 결과가 실모델 결과로 재사용되지 않는 것도 이 때문입니다.
 - 이미지 축소 기준, effort, max_tokens처럼 출력에 영향을 주는 요청 설정을 바꾸면 해당 프롬프트 버전을 올립니다. 키는 모델과 프롬프트 버전만 보기 때문입니다.
@@ -1213,6 +1214,58 @@ seed 42, L2 PNG, 시나리오별 2세트(16세트, 문서 62건)와 R-03 원 세
 - 상태는 앞으로만 이동합니다. 문서는 NEEDS_REVIEW에서만 APPROVED나 REJECTED가 되고, 작업은 OPEN, IN_PROGRESS, DONE 순서로만 바뀝니다.
 - 낙관적 잠금: 변경 요청은 상세에서 읽은 version을 함께 보냅니다. `(id, version, status != DONE)` 조건으로 갱신하면서 version을 1 올리고, 갱신된 행이 없으면 409입니다. 이미 끝난 작업은 ALREADY_DECIDED, 그 밖의 버전 차이는 VERSION_CONFLICT입니다. 작업, validations, 문서, decisions, 감사 로그는 한 트랜잭션으로 묶어 하나라도 실패하면 모두 되돌립니다.
 - 감사 로그: actor에 사용자 id, input_hash에 file_hash, model과 prompt_version에 검수 대상 값을 만든 추출 모델과 버전을 남깁니다. 동작은 REVIEW_VIEWED(상세 조회), REVIEW_CORRECTED, REVIEW_ACKNOWLEDGED, REVIEW_APPROVED, REVIEW_REJECTED입니다. result에는 작업 id, version, 상태 전이, 수정한 필드 이름, 남은 위반 규칙 ID만 넣고 필드 값, 금액, 메모 내용은 넣지 않습니다. 메모는 decisions.note에만 있고 로그에는 유무만 남깁니다. REVIEW_ACKNOWLEDGED에는 작업 id와 규칙 ID만 남기고, 승인 로그의 acknowledgedRules에 확인 처리로 통과한 규칙 ID를 남깁니다.
+
+### 7.12 모의 ERP 전기
+
+승인된 청구를 모의 ERP에 전기하고 문서를 POSTED로 옮기는 POST 단계입니다(F-07). LLM은 쓰지 않으며 워커 코드가 MCP 도구를 직접 호출합니다.
+
+ERP MCP 서버
+
+- `apps/api/src/erp-mcp.ts`가 진입점인 별도 프로세스입니다(ARCHITECTURE 8절). 외부 시스템을 흉내 내므로 ProofGate의 DB와 모듈을 쓰지 않고, 도구 입출력 계약(`packages/schema`의 erp.ts)만 공유합니다.
+- 공식 MCP TypeScript SDK v2의 Streamable HTTP를 상태 없이 제공합니다. 경로는 `/mcp`, 상태 확인은 `/health`입니다.
+- 전기 내역은 자체 SQLite 파일(`ERP_DB_PATH`)에 저장합니다. 서버를 다시 띄워도 멱등 키가 남아야 중복을 막을 수 있기 때문입니다. Node 24 내장 `node:sqlite`를 쓰며 이 모듈은 아직 실험 기능입니다.
+- 기본 바인딩은 127.0.0.1이고 localhost가 아닌 Host와 Origin은 거부합니다. 인증은 없으므로 외부에 공개하지 않습니다. 배포할 때의 인증은 W7에서 정합니다.
+
+| 도구 | 입력 | 결과 |
+| --- | --- | --- |
+| erp.post_entry | idempotencyKey, claimId, claimDate, amount, accountHolder, maskedAccountNumber | entryId, postedAt, duplicate |
+| erp.get_entry | idempotencyKey | 전기 내역 또는 null |
+
+- 입력은 양쪽에서 같은 Zod 스키마로 검증하고, 정의하지 않은 항목이 있으면 거부합니다. 계좌번호는 `*`가 없으면 거부합니다.
+- 같은 키와 같은 내용이면 새로 전기하지 않고 기존 entryId와 `duplicate: true`를 돌려줍니다. 같은 키에 다른 내용이거나 같은 청구에 다른 키면 IDEMPOTENCY_CONFLICT입니다. 키와 claim_id에 각각 유니크 제약을 둡니다.
+
+전기 조건
+
+- 청구의 모든 문서가 AUTO_APPROVED 또는 APPROVED일 때만 청구 단위로 한 번 전기합니다. 반려, 검수 대기, 처리 중 문서가 하나라도 있으면 전기하지 않습니다.
+- 전기 값은 청구서의 청구일, 청구 금액, 지급 계좌 예금주와 통장 사본의 마스킹 계좌번호입니다. 규칙 판정에 쓴 값(VALIDATE 결과의 fields)에 검수자 수정값을 덮어쓴 값이며, 검수 재판정(7.11)과 같은 함수로 만듭니다. 통장 사본은 필수 서류가 아니므로 없으면 계좌번호는 null입니다.
+
+중복 방지
+
+- 멱등 키는 `claim:{claim_id}`입니다. 전기 시점이나 설정에 따라 바뀌지 않습니다.
+- pipeline_steps: POST는 문서 단계이므로 content_hash를 비우고 `(document_id, step)`으로 찾습니다(5.2). 청구 단위로 한 번만 실행되도록 청구서 문서에만 POST 행을 둡니다. 전기할 수 있는 청구는 R-02에 따라 청구서가 정확히 1건입니다. 결과에 멱등 키를 남기고, 재사용할 때 이 청구의 키와 같은지 확인합니다.
+- ERP는 성공했지만 결과를 저장하기 전에 워커가 죽으면 POST 행이 RUNNING으로 남습니다. 5분 뒤 다시 실행하면 같은 키를 보내므로 ERP가 기존 전기를 돌려줍니다. 결과를 저장했지만 문서 상태를 바꾸기 전에 죽으면 저장된 결과를 재사용해 상태만 옮깁니다.
+- 문서 상태는 claim 행을 잠그고 한 트랜잭션에서 모두 POSTED로 옮깁니다. AUTO_APPROVED와 APPROVED에서만 옮기므로 뒤로 가지 않습니다.
+
+등록과 복구
+
+- 자동 승인은 ROUTE 뒤에 워커가, 검수 승인은 커밋 뒤에 API가 청구의 전기 조건을 확인하고 POST 잡을 등록합니다. 등록에 실패해도 승인은 그대로 유지합니다.
+- 워커는 기동할 때와 1분마다 전기 조건을 갖췄지만 끝나지 않은 청구를 찾아 다시 등록합니다. 승인과 등록 사이의 중단, 멈춘 RUNNING을 복구합니다. 최종 실패(FAILED)는 자동으로 다시 등록하지 않습니다.
+- `ERP_MCP_URL`이 비어 있으면 전기하지 않고 승인 상태로 둡니다. 나중에 켜면 쌓인 승인 청구를 전기합니다. 평가와 흐름 확인 스크립트(eval:run, flow:check, flow:real, review:check)는 비워서 실행하므로 분기 상태와 평가 수치가 바뀌지 않습니다.
+
+실패 처리
+
+| 사유 | 의미 | 재시도 |
+| --- | --- | --- |
+| ERP_UNAVAILABLE | 연결 실패, 시간 초과(10초), ERP 내부 오류 | 큐 재시도 3회 |
+| ERP_BAD_RESPONSE | 응답이 계약과 다름 | 큐 재시도 3회 |
+| ERP_CONFLICT | 같은 키나 같은 청구의 다른 내용이 이미 있음 | 하지 않음 |
+| ERP_INVALID_INPUT | 입력이 계약과 다름 | 하지 않음 |
+| POST_VALUES_UNAVAILABLE | 전기할 값이 저장되지 않음 | 하지 않음 |
+
+- 끝내 실패하면 문서는 승인 상태를 유지하고 사유 코드는 pipeline_steps.error와 감사 로그 STEP_FAILED에 남깁니다. ERP를 복구한 뒤 `pnpm --filter api erp:retry`로 실패한 청구를 다시 등록합니다.
+- 감사 로그의 POST 요약에는 claim_id, entryId, 중복 여부만 남깁니다. 오류는 위 사유 코드로만 남기고 ERP가 보낸 오류 원문은 버립니다. ERP 서버 로그에도 ID와 결과만 남깁니다.
+
+통합 확인: `pnpm --filter api post:check`가 업로드, 승인, 전기를 한 번에 확인합니다. 개발 DB를 건드리지 않도록 같은 Postgres의 별도 DB(`proofgate_check`, 실행마다 다시 만듦)와 Redis 1번 DB, 임시 ERP 저장소를 씁니다. 모의 응답과 개발용 세트만 쓰며 `pnpm run check`와 CI에는 넣지 않습니다.
 
 ## 8. 화면
 

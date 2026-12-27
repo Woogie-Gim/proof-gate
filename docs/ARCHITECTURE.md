@@ -11,7 +11,7 @@
 | Redis | BullMQ 큐 |
 | S3 | 원본과 마스킹본 보관 (로컬은 SeaweedFS S3 게이트웨이, 컨테이너 8333을 호스트 `S3_HOST_PORT` 기본 18333으로 공개) |
 | Claude API | 분류, 추출, 불일치 필드 판정 |
-| MCP 서버 | 모의 ERP 도구(`erp.post_entry` 등) 노출 |
+| MCP 서버 (erp-mcp.ts) | 모의 ERP 도구(`erp.post_entry`, `erp.get_entry`) 노출, 전기 내역은 자체 SQLite 파일에 저장 |
 
 worker는 별도 앱이 아니라 api와 같은 코드베이스의 두 번째 진입점으로 둡니다. 모듈과 Prisma 클라이언트를 그대로 공유해 1인 개발의 관리 비용을 줄이기 위한 결정이며 필요하면 나중에 분리합니다.
 
@@ -20,7 +20,8 @@ worker는 별도 앱이 아니라 api와 같은 코드베이스의 두 번째 �
 ```
 UPLOADED -> MASKED -> CLASSIFIED -> EXTRACTED -> VALIDATED
          -> AUTO_APPROVED 또는 NEEDS_REVIEW
-         -> APPROVED 또는 REJECTED -> POSTED
+         -> APPROVED 또는 REJECTED (검수)
+AUTO_APPROVED 또는 APPROVED -> POSTED (청구의 모든 문서가 승인된 뒤)
 ```
 
 보완 요청이 나가면 `WAITING` 상태로 대기하고 서류가 도착하면 `NEEDS_REVIEW`로 돌아갑니다.
@@ -74,6 +75,11 @@ Claude API는 토큰 확률을 제공하지 않고 모델의 자기보고 값은
 ### 3.6 검수 큐 우선순위
 위반 심각도, 청구 금액, 대기 시간을 가중 합산해 정렬합니다.
 
+### 3.7 모의 ERP 전기
+청구의 모든 문서가 승인되면 워커가 MCP 클라이언트로 `erp.post_entry`를 직접 호출합니다. LLM은 관여하지 않습니다. 청구 ID로 만든 멱등 키를 ERP와 pipeline_steps 양쪽에서 확인하므로 호출은 여러 번 일어날 수 있어도 전기는 한 번만 남습니다. ERP 장애가 재시도로도 풀리지 않으면 승인 상태를 유지하고 사유를 남깁니다. 상세는 SPEC 7.12를 따릅니다.
+
+ERP 서버는 api와 같은 코드베이스의 세 번째 진입점이지만 ProofGate의 DB와 모듈을 쓰지 않는 별도 프로세스입니다. 외부 시스템의 장애와 중복 요청을 실제와 같은 경계에서 확인하기 위해서입니다.
+
 ## 4. 큐와 안정성
 
 - 잡은 단계마다 하나이며 잡 이름은 단계명, 잡 ID는 `{documentId}_{step}`입니다. 같은 파일을 올린 두 문서가 서로의 잡을 막지 않도록 해시가 아니라 문서 ID를 씁니다. 큐에 같은 잡 ID가 남아 있으면 중복 등록은 무시됩니다.
@@ -122,7 +128,7 @@ h는 원본 파일의 sha256 소문자 16진수 64자이며 documents.file_hash�
 
 | 환경 | 구성 |
 | --- | --- |
-| 로컬 | docker compose: Postgres, Redis, SeaweedFS(`weed server -s3`, 버킷은 `seaweedfs-init`이 생성). web, api, worker는 호스트에서 pnpm으로 실행 |
+| 로컬 | docker compose: Postgres, Redis, SeaweedFS(`weed server -s3`, 버킷은 `seaweedfs-init`이 생성), 모의 ERP(erp-mcp). web, api, worker는 호스트에서 pnpm으로 실행 |
 | 프로덕션 | EC2 1대에 compose 구성과 Caddy(HTTPS), S3, ECR 이미지, SSM Parameter Store |
 | DB | 비용을 보고 RDS 또는 컨테이너 Postgres 중 선택 (결정 대기) |
 
@@ -149,6 +155,7 @@ proof-gate/
       src/
         main.ts
         worker.ts
+        erp-mcp.ts
         documents/   업로드 API
         pipeline/    단계 실행기와 워커 처리기
         llm/         LLM 제공자 인터페이스, 모의 제공자, Claude 제공자, 프롬프트, 비용 기록과 상한
@@ -158,7 +165,8 @@ proof-gate/
         audit/       감사 로그 기록
         auth/        로그인, 토큰, 역할 검사
         review/      검수 목록과 상세, 금액 수정, 승인, 반려
-        (예정)       erp-mcp
+        posting/     전기 조건, MCP 클라이언트, POST 단계, 누락 복구
+        erp-mcp/     모의 ERP MCP 서버와 전기 저장소 (다른 모듈을 참조하지 않음)
   packages/
     schema/
     eval/
