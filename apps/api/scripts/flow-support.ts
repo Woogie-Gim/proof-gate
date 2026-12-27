@@ -22,6 +22,7 @@ import { contentKey, type StepModel } from '../src/pipeline/content-key';
 import { resolveExtraction } from '../src/confidence/judge-signal';
 import { extractResultSchema, judgeResultSchema } from '../src/pipeline/pipeline.service';
 import { PIPELINE_QUEUE } from '../src/queue/queue.constants';
+import { toRedisOptions } from '../src/queue/queue.module';
 import { sha256Hex } from '../src/storage/storage-key';
 
 // flow:check와 flow:real 공용 헬퍼, 렌더 PNG 업로드부터 분기 결과 수집까지
@@ -73,13 +74,13 @@ export interface FlowContext {
 // 파이프라인 테이블을 비우므로 로컬 DB와 Redis만 허용
 export function createFlowContext(port: number, purpose: string): FlowContext {
   const databaseUrl = z.string().parse(process.env.DATABASE_URL);
-  const redisUrl = new URL(z.string().parse(process.env.REDIS_URL));
+  const redisUrl = z.url().parse(process.env.REDIS_URL);
   if (!['localhost', '127.0.0.1'].includes(new URL(databaseUrl).hostname)) {
     throw new Error(`${purpose}는 파이프라인 테이블을 비우므로 로컬 DB에서만 실행`);
   }
   return {
     prisma: new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) }),
-    queue: new Queue(PIPELINE_QUEUE, { connection: { host: redisUrl.hostname, port: Number(redisUrl.port || 6379) } }),
+    queue: new Queue(PIPELINE_QUEUE, { connection: toRedisOptions(redisUrl) }),
     port,
   };
 }
@@ -161,17 +162,19 @@ export function assertBuilt(): void {
 // 이 실행에서 띄운 API만 받는 임시 서명 키
 const FLOW_JWT_SECRET = randomBytes(48).toString('base64');
 
-export function startProcess(entry: string, env: NodeJS.ProcessEnv): ChildProcess {
-  const child = spawn(process.execPath, [join('dist', entry)], { cwd: API_DIR, env: { ...env, AUTH_JWT_SECRET: FLOW_JWT_SECRET }, stdio: ['ignore', 'ignore', 'pipe'] });
+// erpMcpUrl을 주지 않으면 .env에 주소가 있어도 전기하지 않아 분기 상태가 최종으로 남음 (SPEC 7.12)
+export function startProcess(entry: string, env: NodeJS.ProcessEnv, erpMcpUrl = ''): ChildProcess {
+  const child = spawn(process.execPath, [join('dist', entry)], { cwd: API_DIR, env: { ...env, AUTH_JWT_SECRET: FLOW_JWT_SECRET, ERP_MCP_URL: erpMcpUrl }, stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(`[${entry}] ${chunk.toString()}`));
   return child;
 }
 
-// 업로더 계정을 만들고 토큰 발급, 비밀번호 해시가 형식에 맞지 않아 로그인은 불가
-async function uploaderToken(ctx: FlowContext): Promise<string> {
+// 확인용 계정을 만들고 토큰 발급, 비밀번호 해시가 형식에 맞지 않아 로그인은 불가
+export async function flowToken(ctx: FlowContext, role: 'UPLOADER' | 'REVIEWER' = 'UPLOADER'): Promise<string> {
+  const loginId = role === 'UPLOADER' ? 'flow-script' : 'flow-script-reviewer';
   const user = await ctx.prisma.user.upsert({
-    where: { loginId: 'flow-script' },
-    create: { loginId: 'flow-script', name: '흐름 확인 스크립트', role: 'UPLOADER', passwordHash: 'disabled' },
+    where: { loginId },
+    create: { loginId, name: '흐름 확인 스크립트', role, passwordHash: 'disabled' },
     update: {},
   });
   return new JwtService({ secret: FLOW_JWT_SECRET }).signAsync({ sub: user.id }, { algorithm: 'HS256', expiresIn: 300 });
@@ -201,7 +204,7 @@ export async function upload(ctx: FlowContext, set: SetInput): Promise<string> {
   for (const file of set.files) {
     form.append('files', new Blob([new Uint8Array(file.bytes)], { type: 'image/png' }), `${file.docId}.png`);
   }
-  const response = await fetch(`http://localhost:${ctx.port}/documents`, { method: 'POST', body: form, headers: { authorization: `Bearer ${await uploaderToken(ctx)}` } });
+  const response = await fetch(`http://localhost:${ctx.port}/documents`, { method: 'POST', body: form, headers: { authorization: `Bearer ${await flowToken(ctx)}` } });
   if (!response.ok) {
     throw new Error(`업로드 실패 ${set.label.setId}: ${response.status} ${await response.text()}`);
   }

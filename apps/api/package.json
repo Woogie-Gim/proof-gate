@@ -26,6 +26,8 @@
     "curve": "tsx scripts/confidence-curve.ts",
     "report:replay": "tsx scripts/report-replay.ts",
     "review:check": "nest build && tsx scripts/review-check.ts",
+    "post:check": "nest build && tsx scripts/post-check.ts",
+    "erp:retry": "tsx scripts/erp-retry.ts",
     "flow:real": "nest build && tsx scripts/flow-real.ts",
     "eval:run": "nest build && tsx scripts/eval-run.ts"
   },

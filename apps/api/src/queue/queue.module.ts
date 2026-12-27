@@ -7,7 +7,7 @@ import { PipelineQueueService } from './pipeline-queue.service';
 import { PIPELINE_QUEUE } from './queue.constants';
 
 // redis://user:pass@host:port/db 형식을 ioredis 옵션으로 변환
-function toRedisOptions(redisUrl: string): RedisOptions {
+export function toRedisOptions(redisUrl: string): RedisOptions {
   const url = new URL(redisUrl);
   const db = url.pathname.length > 1 ? Number(url.pathname.slice(1)) : 0;
   return {

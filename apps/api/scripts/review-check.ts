@@ -279,7 +279,7 @@ async function main(): Promise<void> {
   assertBuilt();
   const api = spawn(process.execPath, [join('dist', 'main.js')], {
     cwd: API_DIR,
-    env: { ...process.env, PORT: String(PORT), MOCK_LLM: 'true' },
+    env: { ...process.env, PORT: String(PORT), MOCK_LLM: 'true', ERP_MCP_URL: '' },
     stdio: ['ignore', 'ignore', 'inherit'],
   });
   try {
