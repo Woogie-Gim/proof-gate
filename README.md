@@ -2,7 +2,7 @@
 
 증빙 서류를 읽고 검증해 자동 처리할 건과 사람이 검수할 건을 가려내는 에이전트 파이프라인입니다.
 
-> 상태: 개발 중 (W5 신뢰도와 평가셋). 업로드부터 자동 승인과 검수 분기까지의 파이프라인과 개발셋 평가를 마쳤고, 홀드아웃 최종 측정이 남았습니다. 검수 화면과 모의 ERP 연동(W6), 배포(W7), 대시보드(W8)는 아직 구현 전입니다. 모든 데이터는 합성 서류와 공개 샘플만 사용하며 실제 개인정보는 사용하지 않습니다.
+> 상태: 개발 중 (W5 신뢰도와 평가셋). 업로드부터 자동 승인과 검수 분기까지의 파이프라인과 개발셋 평가를 마쳤고, 홀드아웃 최종 측정이 남았습니다. 승인된 청구를 모의 ERP(MCP)에 전기하는 단계까지 구현했습니다. 검수 화면(W6), 배포(W7), 대시보드(W8)는 아직 구현 전입니다. 모든 데이터는 합성 서류와 공개 샘플만 사용하며 실제 개인정보는 사용하지 않습니다.
 
 ## 문제 정의
 
@@ -84,7 +84,7 @@
 ```bash
 pnpm install
 cp .env.example .env                 # AUTH_JWT_SECRET(32자 이상)과 SEED_*_PASSWORD(12자 이상) 입력
-docker compose up -d                 # Postgres, Redis, SeaweedFS
+docker compose up -d                 # Postgres, Redis, SeaweedFS, 모의 ERP MCP 서버
 pnpm db:generate
 pnpm build:packages
 pnpm --filter api db:migrate

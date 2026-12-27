@@ -1267,6 +1267,24 @@ ERP MCP 서버
 
 통합 확인: `pnpm --filter api post:check`가 업로드, 승인, 전기를 한 번에 확인합니다. 개발 DB를 건드리지 않도록 같은 Postgres의 별도 DB(`proofgate_check`, 실행마다 다시 만듦)와 Redis 1번 DB, 임시 ERP 저장소를 씁니다. 모의 응답과 개발용 세트만 쓰며 `pnpm run check`와 CI에는 넣지 않습니다.
 
+2026-12-27 결과(개발용 L1 5세트, 워커 2개, 약 21초)는 전 항목 통과입니다.
+
+| 시나리오 | 결과 |
+| --- | --- |
+| 자동 승인 청구 | 검수 없이 POSTED, ERP 값이 서류와 같음 |
+| R-01 청구의 금액을 고쳐 승인 | 마지막 승인 뒤 POSTED, ERP 금액은 고친 값 |
+| R-05 청구의 일부 반려 | 전기하지 않음, POST 행 없음 |
+| ERP 중단 중 자동 승인 | 3회 실패 뒤 AUTO_APPROVED 유지, 사유 ERP_UNAVAILABLE, 재등록하면 POSTED |
+| 같은 청구의 POST 잡 8건을 두 워커가 동시 처리 | 새 실행 1회 |
+| ERP 성공 뒤 결과 저장 전 중단 | 워커를 다시 띄우면 기존 전기를 받아 POSTED |
+| ERP 전기 수 | 4건, 전기 대상 청구 수와 같음 |
+
+한계
+
+- 전기 취소와 정정은 없습니다. POSTED는 마지막 상태입니다.
+- 멈춘 RUNNING은 5분이 지나야 다시 실행합니다(7.2).
+- 최종 실패한 청구는 사람이 `erp:retry`를 실행해야 다시 전기합니다. 실패 알림은 대시보드(W8)에서 다룹니다.
+
 ## 8. 화면
 
 시안: https://claude.ai/artifact/DzbBHH3coz51VudoF5MpbG

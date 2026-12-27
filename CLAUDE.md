@@ -10,7 +10,7 @@ ProofGate 저장소의 작업 규칙입니다. 코드를 작성하거나 수정�
 
 ```
 apps/web        Next.js 검수 화면과 대시보드
-apps/api        NestJS (src/main.ts HTTP, src/worker.ts 큐 워커)
+apps/api        NestJS (src/main.ts HTTP, src/worker.ts 큐 워커, src/erp-mcp.ts 모의 ERP MCP 서버)
 packages/schema Zod 스키마와 공용 타입
 packages/eval   평가셋 생성기와 평가 스크립트
 infra           docker compose, 배포 스크립트, CI 보조 파일
@@ -21,7 +21,7 @@ docs            설계 문서
 
 ```bash
 pnpm install              # 의존성 설치
-docker compose up -d      # Postgres, Redis, SeaweedFS(S3 호스트 포트 S3_HOST_PORT, 기본 18333) 기동과 버킷 생성
+docker compose up -d      # Postgres, Redis, SeaweedFS(S3 호스트 포트 S3_HOST_PORT, 기본 18333), 모의 ERP(ERP_MCP_PORT, 기본 3200) 기동과 버킷 생성
 pnpm --filter api dev     # API 개발 서버
 pnpm --filter web dev     # 웹 개발 서버
 pnpm --filter eval generate -- --seed 42  # 합성 청구 세트 정답 라벨 생성 (packages/eval/out)
@@ -34,6 +34,9 @@ pnpm run check            # CI와 같은 순서로 generate, validate, typecheck
 pnpm --filter api db:migrate  # Prisma 마이그레이션 생성과 적용
 pnpm --filter api seed:dev    # 개발용 역할별 계정 생성 (로컬 DB 전용, .env의 SEED_*_PASSWORD 필요)
 pnpm --filter api review:check  # 실제 Postgres에서 로그인, 검수 결정, 재판정, 재제출, 위반 확인 처리, 동시 처리 확인 (seed:dev 필요, 확인용 claim만 만들고 지움, check 제외)
+pnpm --filter api dev:erp     # 모의 ERP MCP 서버를 호스트에서 실행 (docker compose의 erp-mcp 대신 쓸 때)
+pnpm --filter api post:check  # 실제 Postgres에서 업로드, 자동 승인과 검수 승인, ERP 전기, 장애와 중복 확인 (별도 DB proofgate_check와 Redis 1번 DB를 새로 만들어 사용, 로컬 인프라와 렌더 결과 필요, check 제외)
+pnpm --filter api erp:retry -- --claim <청구 ID>  # ERP 전기가 최종 실패한 청구를 다시 등록, 생략하면 실패한 청구 전체
 pnpm --filter api db:check    # DB 연결과 멱등 제약 확인
 pnpm --filter api s3:check    # S3 버킷 접근과 업로드, 다운로드 왕복 확인
 pnpm --filter api flow:check -- --per-scenario 2 --level 2  # 렌더 PNG 업로드부터 분기까지 모의 응답 통합 확인, 오류 주입 없음과 있음, 중복 재사용, 개발용 세트만 (로컬 인프라와 렌더 결과 필요, check 제외, 파이프라인 테이블을 비움)
